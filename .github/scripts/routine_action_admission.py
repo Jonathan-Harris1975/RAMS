@@ -32,7 +32,8 @@ def action_pin_updates(before, after):
     for a, b in zip(old, new):
         if a == b:
             continue
-        left, right = ACTION_LINE.match(a), ACTION_LINE.match(b)
+        # Reject trailing content; a prefix match is not complete diff evidence.
+        left, right = ACTION_LINE.fullmatch(a), ACTION_LINE.fullmatch(b)
         if not left or not right:
             return None
         if any(left[k] != right[k] for k in ("prefix", "action", "end")):
