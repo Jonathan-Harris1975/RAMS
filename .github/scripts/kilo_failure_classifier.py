@@ -15,7 +15,7 @@ ACTIONABLE_CHECK = re.compile(
 # These operations are handled by the existing operational/autofix lanes.
 PLUMBING = re.compile(
     r"\b(autofix|checkout|cache|artifact|runner|wait|attestation|scorecard)\b|"
-    r"\b(?:set up|setup|upload|download|install)\b", re.I)
+    r"\b(?:set\s+up|setup|upload|download|install)\b", re.I)
 EXTERNAL = re.compile(
     r"\b(account|billing|quota|rate.limit|credential|permissions?|token|"
     r"authentication|authorization)\b|"
@@ -23,7 +23,7 @@ EXTERNAL = re.compile(
     re.I)
 # Provider operations alone do not imply a code defect. Named tests, builds and
 # integration checks can be repaired even when their job refers to a provider.
-PROVIDER = re.compile(r"\b(deploy|deployment|koyeb|cloudflare|pages|worker)\b", re.I)
+PROVIDER = re.compile(r"\b(deploy|deployment|koyeb|cloudflare|pages)\b", re.I)
 DETERMINISTIC = re.compile(
     r"\b(test|pytest|vitest|jest|unit|integration|build|compile|type(?:check)?|"
     r"mypy|pyright|lint|eslint|ruff|toolchain|schema|lock(?:file)?|actionlint)\b", re.I)
@@ -33,7 +33,7 @@ def is_repairable(step: str) -> bool:
     if EXTERNAL.search(step) or PLUMBING.search(step):
         return False
     if PROVIDER.search(step) and (
-        not DETERMINISTIC.search(step) or re.search(r"\b(?:smoke|live|readiness|health)\b", step, re.I)
+        not DETERMINISTIC.search(step) or re.search(r"\b(?:smoke|live|readiness|deploy\.health)\b", step, re.I)
     ):
         return False
     return bool(ACTIONABLE_CHECK.search(step))

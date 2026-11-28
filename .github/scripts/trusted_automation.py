@@ -660,8 +660,8 @@ def require_operator_risk_approval(pr: dict[str, Any], paths: list[str], kind: s
     if kind == "renovate" and renovate_auto_eligible(pr):
         try:
             routine = verified_routine_action_update(pr, paths, get, REPO, DEFAULT_BRANCH)
-        except (ApiError, KeyError, ValueError, TypeError, StopIteration, OSError, AttributeError):
-            log(f"PR #{number}: routine action evidence unavailable; retaining owner-risk gate.")
+        except (ApiError, KeyError, ValueError, TypeError, StopIteration, OSError, AttributeError) as exc:
+            log(f"PR #{number}: routine action evidence unavailable ({type(exc).__name__}); retaining owner-risk gate.")
             routine = False
         if routine:
             if RISK_APPROVAL_LABEL in labels:

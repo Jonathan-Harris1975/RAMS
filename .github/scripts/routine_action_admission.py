@@ -14,6 +14,7 @@ ACTION_LINE = re.compile(
     r"@(?P<sha>[0-9a-f]{40}) # (?P<tag>v[0-9]+\.[0-9]+\.[0-9]+)(?P<end>\r?\n?)"
 )
 SHA = re.compile(r"[0-9a-f]{40}")
+MAX_ROUTINE_WORKFLOW_FILES = 20
 WORKFLOW = re.compile(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml")
 
 
@@ -25,12 +26,13 @@ def action_pin_updates(before, after):
     """Return exact changed action/tag/SHA tuples, or None for any other edit."""
     old, new = before.splitlines(keepends=True), after.splitlines(keepends=True)
     if len(old) != len(new):
+        # Reject: routine lane only admits in-place pin updates; no line additions/removals.
         return None
     updates = set()
     for a, b in zip(old, new):
         if a == b:
             continue
-        left, right = ACTION_LINE.fullmatch(a), ACTION_LINE.fullmatch(b)
+        left, right = ACTION_LINE.match(a), ACTION_LINE.match(b)
         if not left or not right:
             return None
         if any(left[k] != right[k] for k in ("prefix", "action", "end")):
@@ -91,7 +93,7 @@ def verified_routine_action_update(pr, paths, get, repo, default_branch):
         or base.get("ref") != default_branch
         or not str(head.get("ref", "")).startswith("renovate/")
         or not SHA.fullmatch(head_sha) or not SHA.fullmatch(base_sha)
-        or not paths or len(paths) > 20
+        or not paths or len(paths) > MAX_ROUTINE_WORKFLOW_FILES
         or any(not WORKFLOW.fullmatch(p) for p in paths)
     ):
         return False

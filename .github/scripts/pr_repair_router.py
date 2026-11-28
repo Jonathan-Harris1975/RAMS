@@ -209,7 +209,7 @@ def extract(event: dict) -> tuple[dict, str, list[str]] | None:
         steps = failed_run_steps(int(run["id"]))
         if not steps:
             return None  # Runner/setup/transient failures have no verified repair target.
-        # Classify raw step names before adding the job context above.
+        # Raw step names were classified inside failed_run_steps; these steps already have job context.
         actionable = steps
         if not actionable:
             print("No Kilo-repairable failed step was identified; leaving autofix/operations to handle it.")
