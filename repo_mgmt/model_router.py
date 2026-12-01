@@ -489,9 +489,9 @@ class ModelRouter:
     def _flex_enabled(self, model: str) -> bool:
         # RAMS is asynchronous maintenance/audit work. Only endpoint IDs whose
         # Flex availability has been verified on OpenRouter enter this tier.
-        return self._cfg.rms_openrouter_scheduled_flex_enabled and model in {
+        return self._cfg.rms_openrouter_scheduled_flex_enabled and (model in {
             "openai/gpt-5.6-luna", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol",
-        }
+        } or (model.rsplit("-", 1)[-1].isdigit() and len(model.rsplit("-", 1)[-1]) == 8 and model.rsplit("-", 1)[0] in {"openai/gpt-5.6-luna", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol"}))
 
     def _flex_timeout(self) -> httpx.Timeout:
         return httpx.Timeout(
@@ -525,7 +525,7 @@ class ModelRouter:
             if not self._flex_unavailable(exc):
                 raise
             claim_recovery()
-            logger.info("model_router: Flex unavailable; retrying same model on standard tier")
+            logger.info("model_router: Flex unavailable model=%s status=%s; retrying same model on standard tier", model, exc.status_code)
             # Omit the optional tier on the standard retry. OpenRouter's standard route is
             # the documented default when no tier is sent; sending a literal fallback
             # value can turn recovery into a second parameter-rejection failure.
@@ -546,6 +546,8 @@ class ModelRouter:
         )
         if service_tier is not None:
             payload["service_tier"] = service_tier
+            if service_tier == "flex":
+                payload["provider"]["require_parameters"] = True
         exact_context = self._requires_exact_context(system)
         last_error: ModelError | None = None
         for route_name, url, route_headers, route_payload in self._context_attempts(
@@ -615,7 +617,7 @@ class ModelRouter:
             if not self._flex_unavailable(exc):
                 raise
             claim_recovery()
-            logger.info("model_router: Flex unavailable; retrying same model on standard tier")
+            logger.info("model_router: Flex unavailable model=%s status=%s; retrying same model on standard tier", model, exc.status_code)
             # Keep the standard retry on the provider's normal route by omitting the
             # optional tier parameter (see sync path above).
             return await self._call_async_once(*args)
@@ -635,6 +637,8 @@ class ModelRouter:
         )
         if service_tier is not None:
             payload["service_tier"] = service_tier
+            if service_tier == "flex":
+                payload["provider"]["require_parameters"] = True
         exact_context = self._requires_exact_context(system)
         last_error: ModelError | None = None
         for route_name, url, route_headers, route_payload in self._context_attempts(
@@ -718,6 +722,7 @@ class ModelRouter:
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
             "X-Title": self._cfg.openrouter_app_name,
+            "X-OpenRouter-Metadata": "enabled",
         }
         if self._cfg.openrouter_http_referer.strip():
             headers["HTTP-Referer"] = self._cfg.openrouter_http_referer.strip()
@@ -971,6 +976,7 @@ class ModelRouter:
             raise ModelError(
                 f"OpenRouter returned invalid JSON for {requested_model}"
             ) from exc
+        logger.info("model_router: actual service tier=%s response_id=%s", data.get("service_tier") or "unconfirmed", data.get("id"))
         try:
             content = str(data["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError) as exc:
