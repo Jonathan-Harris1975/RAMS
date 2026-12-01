@@ -558,6 +558,9 @@ class ModelRouter:
         if service_tier is not None:
             payload["service_tier"] = service_tier
             if service_tier == "flex":
+                # Flex tier requires strict parameter validation; json_mode also sets
+                # require_parameters in _request_parts. Both paths converge on the same
+                # provider flag for different OpenRouter requirements.
                 payload["provider"]["require_parameters"] = True
         exact_context = self._requires_exact_context(system)
         last_error: ModelError | None = None
@@ -649,6 +652,9 @@ class ModelRouter:
         if service_tier is not None:
             payload["service_tier"] = service_tier
             if service_tier == "flex":
+                # Flex tier requires strict parameter validation; json_mode also sets
+                # require_parameters in _request_parts. Both paths converge on the same
+                # provider flag for different OpenRouter requirements.
                 payload["provider"]["require_parameters"] = True
         exact_context = self._requires_exact_context(system)
         last_error: ModelError | None = None
