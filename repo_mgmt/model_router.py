@@ -486,12 +486,23 @@ class ModelRouter:
         jitter = random.uniform(0.0, min(base * 0.2, 1.0))
         return float(min(base + jitter, self._cfg.rms_openrouter_retry_max_seconds))
 
+    # Base Flex-eligible model families. Dated variants with 8-digit suffixes are also accepted.
+    _FLEX_FAMILIES = {
+        "openai/gpt-5.6-luna",
+        "openai/gpt-6.1-terra",
+        "openai/gpt-6.1-sol",
+    }
+
     def _flex_enabled(self, model: str) -> bool:
         # RAMS is asynchronous maintenance/audit work. Only endpoint IDs whose
         # Flex availability has been verified on OpenRouter enter this tier.
-        return self._cfg.rms_openrouter_scheduled_flex_enabled and model in {
-            "openai/gpt-5.6-luna", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol",
-        }
+        if not self._cfg.rms_openrouter_scheduled_flex_enabled:
+            return False
+        if model in ModelRouter._FLEX_FAMILIES:
+            return True
+        # Allow dated variants like openai/gpt-6.1-terra-20261115 (8-digit suffix).
+        prefix, _, suffix = model.rpartition("-")
+        return suffix.isdigit() and len(suffix) == 8 and prefix in ModelRouter._FLEX_FAMILIES
 
     def _flex_timeout(self) -> httpx.Timeout:
         return httpx.Timeout(
@@ -525,7 +536,7 @@ class ModelRouter:
             if not self._flex_unavailable(exc):
                 raise
             claim_recovery()
-            logger.info("model_router: Flex unavailable; retrying same model on standard tier")
+            logger.info("model_router: Flex unavailable model=%s status=%s; retrying same model on standard tier", model, exc.status_code or "unknown")
             # Omit the optional tier on the standard retry. OpenRouter's standard route is
             # the documented default when no tier is sent; sending a literal fallback
             # value can turn recovery into a second parameter-rejection failure.
@@ -546,6 +557,11 @@ class ModelRouter:
         )
         if service_tier is not None:
             payload["service_tier"] = service_tier
+            if service_tier == "flex":
+                # Flex tier requires strict parameter validation; json_mode also sets
+                # require_parameters in _request_parts. Both paths converge on the same
+                # provider flag for different OpenRouter requirements.
+                payload["provider"]["require_parameters"] = True
         exact_context = self._requires_exact_context(system)
         last_error: ModelError | None = None
         for route_name, url, route_headers, route_payload in self._context_attempts(
@@ -615,7 +631,7 @@ class ModelRouter:
             if not self._flex_unavailable(exc):
                 raise
             claim_recovery()
-            logger.info("model_router: Flex unavailable; retrying same model on standard tier")
+            logger.info("model_router: Flex unavailable model=%s status=%s; retrying same model on standard tier", model, exc.status_code or "unknown")
             # Keep the standard retry on the provider's normal route by omitting the
             # optional tier parameter (see sync path above).
             return await self._call_async_once(*args)
@@ -635,6 +651,11 @@ class ModelRouter:
         )
         if service_tier is not None:
             payload["service_tier"] = service_tier
+            if service_tier == "flex":
+                # Flex tier requires strict parameter validation; json_mode also sets
+                # require_parameters in _request_parts. Both paths converge on the same
+                # provider flag for different OpenRouter requirements.
+                payload["provider"]["require_parameters"] = True
         exact_context = self._requires_exact_context(system)
         last_error: ModelError | None = None
         for route_name, url, route_headers, route_payload in self._context_attempts(
@@ -971,6 +992,12 @@ class ModelRouter:
             raise ModelError(
                 f"OpenRouter returned invalid JSON for {requested_model}"
             ) from exc
+        if isinstance(data, dict):
+            logger.info(
+                "model_router: actual service tier=%s response_id=%s",
+                data.get("service_tier") or "unconfirmed",
+                data.get("id"),
+            )
         try:
             content = str(data["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError) as exc:
