@@ -486,7 +486,7 @@ class ModelRouter:
         jitter = random.uniform(0.0, min(base * 0.2, 1.0))
         return float(min(base + jitter, self._cfg.rms_openrouter_retry_max_seconds))
 
-    # Verified Flex-eligible model families. Single source of truth for _flex_enabled.
+    # Base Flex-eligible model families. Dated variants with 8-digit suffixes are also accepted.
     _FLEX_FAMILIES = {
         "openai/gpt-5.6-luna",
         "openai/gpt-6.1-terra",
@@ -498,11 +498,11 @@ class ModelRouter:
         # Flex availability has been verified on OpenRouter enter this tier.
         if not self._cfg.rms_openrouter_scheduled_flex_enabled:
             return False
-        if model in self._FLEX_FAMILIES:
+        if model in ModelRouter._FLEX_FAMILIES:
             return True
         # Allow dated variants like openai/gpt-6.1-terra-20261115 (8-digit suffix).
         prefix, _, suffix = model.rpartition("-")
-        return suffix.isdigit() and len(suffix) == 8 and prefix in self._FLEX_FAMILIES
+        return suffix.isdigit() and len(suffix) == 8 and prefix in ModelRouter._FLEX_FAMILIES
 
     def _flex_timeout(self) -> httpx.Timeout:
         return httpx.Timeout(
@@ -536,7 +536,7 @@ class ModelRouter:
             if not self._flex_unavailable(exc):
                 raise
             claim_recovery()
-            logger.info("model_router: Flex unavailable model=%s status=%s; retrying same model on standard tier", model, exc.status_code)
+            logger.info("model_router: Flex unavailable model=%s status=%s; retrying same model on standard tier", model, exc.status_code or "unknown")
             # Omit the optional tier on the standard retry. OpenRouter's standard route is
             # the documented default when no tier is sent; sending a literal fallback
             # value can turn recovery into a second parameter-rejection failure.
@@ -628,7 +628,7 @@ class ModelRouter:
             if not self._flex_unavailable(exc):
                 raise
             claim_recovery()
-            logger.info("model_router: Flex unavailable model=%s status=%s; retrying same model on standard tier", model, exc.status_code)
+            logger.info("model_router: Flex unavailable model=%s status=%s; retrying same model on standard tier", model, exc.status_code or "unknown")
             # Keep the standard retry on the provider's normal route by omitting the
             # optional tier parameter (see sync path above).
             return await self._call_async_once(*args)
