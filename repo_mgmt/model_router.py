@@ -486,12 +486,23 @@ class ModelRouter:
         jitter = random.uniform(0.0, min(base * 0.2, 1.0))
         return float(min(base + jitter, self._cfg.rms_openrouter_retry_max_seconds))
 
+    # Verified Flex-eligible model families. Single source of truth for _flex_enabled.
+    _FLEX_FAMILIES = {
+        "openai/gpt-5.6-luna",
+        "openai/gpt-6.1-terra",
+        "openai/gpt-6.1-sol",
+    }
+
     def _flex_enabled(self, model: str) -> bool:
         # RAMS is asynchronous maintenance/audit work. Only endpoint IDs whose
         # Flex availability has been verified on OpenRouter enter this tier.
-        return self._cfg.rms_openrouter_scheduled_flex_enabled and (model in {
-            "openai/gpt-5.6-luna", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol",
-        } or (model.rsplit("-", 1)[-1].isdigit() and len(model.rsplit("-", 1)[-1]) == 8 and model.rsplit("-", 1)[0] in {"openai/gpt-5.6-luna", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol"}))
+        if not self._cfg.rms_openrouter_scheduled_flex_enabled:
+            return False
+        if model in self._FLEX_FAMILIES:
+            return True
+        # Allow dated variants like openai/gpt-6.1-terra-20261115 (8-digit suffix).
+        prefix, _, suffix = model.rpartition("-")
+        return suffix.isdigit() and len(suffix) == 8 and prefix in self._FLEX_FAMILIES
 
     def _flex_timeout(self) -> httpx.Timeout:
         return httpx.Timeout(
@@ -722,7 +733,6 @@ class ModelRouter:
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
             "X-Title": self._cfg.openrouter_app_name,
-            "X-OpenRouter-Metadata": "enabled",
         }
         if self._cfg.openrouter_http_referer.strip():
             headers["HTTP-Referer"] = self._cfg.openrouter_http_referer.strip()
@@ -976,7 +986,12 @@ class ModelRouter:
             raise ModelError(
                 f"OpenRouter returned invalid JSON for {requested_model}"
             ) from exc
-        logger.info("model_router: actual service tier=%s response_id=%s", data.get("service_tier") or "unconfirmed", data.get("id"))
+        if isinstance(data, dict):
+            logger.info(
+                "model_router: actual service tier=%s response_id=%s",
+                data.get("service_tier") or "unconfirmed",
+                data.get("id"),
+            )
         try:
             content = str(data["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError) as exc:
