@@ -40,6 +40,12 @@ logger = logging.getLogger(__name__)
 _RETRY_STATUSES = {408, 409, 425, 429, 500, 502, 503, 504}
 _JSON_MODE_UNSUPPORTED_STATUSES = {400, 422}
 
+# One source of truth for the OpenRouter model families whose Flex availability
+# has been verified for RAMS scheduled maintenance/audit work.
+_FLEX_MODEL_FAMILIES = frozenset(
+    {"openai/gpt-5.6-luna", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol"}
+)
+
 
 class ModelError(Exception):
     """Raised when an OpenRouter model call fails."""
@@ -489,9 +495,17 @@ class ModelRouter:
     def _flex_enabled(self, model: str) -> bool:
         # RAMS is asynchronous maintenance/audit work. Only endpoint IDs whose
         # Flex availability has been verified on OpenRouter enter this tier.
-        return self._cfg.rms_openrouter_scheduled_flex_enabled and (model in {
-            "openai/gpt-5.6-luna", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol",
-        } or (model.rsplit("-", 1)[-1].isdigit() and len(model.rsplit("-", 1)[-1]) == 8 and model.rsplit("-", 1)[0] in {"openai/gpt-5.6-luna", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol"}))
+        suffix = model.rsplit("-", 1)
+        family = suffix[0] if len(suffix) == 2 else model
+        return self._cfg.rms_openrouter_scheduled_flex_enabled and (
+            model in _FLEX_MODEL_FAMILIES
+            or (
+                len(suffix) == 2
+                and suffix[-1].isdigit()
+                and len(suffix[-1]) == 8
+                and family in _FLEX_MODEL_FAMILIES
+            )
+        )
 
     def _flex_timeout(self) -> httpx.Timeout:
         return httpx.Timeout(
@@ -722,7 +736,6 @@ class ModelRouter:
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
             "X-Title": self._cfg.openrouter_app_name,
-            "X-OpenRouter-Metadata": "enabled",
         }
         if self._cfg.openrouter_http_referer.strip():
             headers["HTTP-Referer"] = self._cfg.openrouter_http_referer.strip()
@@ -976,7 +989,11 @@ class ModelRouter:
             raise ModelError(
                 f"OpenRouter returned invalid JSON for {requested_model}"
             ) from exc
-        logger.info("model_router: actual service tier=%s response_id=%s", data.get("service_tier") or "unconfirmed", data.get("id"))
+        logger.info(
+            "model_router: actual service tier=%s response_id=%s",
+            data.get("service_tier") or "unconfirmed",
+            data.get("id"),
+        ) if isinstance(data, dict) else None
         try:
             content = str(data["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError) as exc:
