@@ -1,0 +1,37 @@
+Metadata-Version: 2.4
+Name: repository-automation-management-service
+Version: 0.1.0
+Summary: Controlled repository-remediation service for the website and AIMS estate
+Requires-Python: <3.15,>=3.11
+License-File: LICENSE
+Requires-Dist: fastapi==0.141.1
+Requires-Dist: starlette==1.6.0
+Requires-Dist: uvicorn[standard]==0.53.0
+Requires-Dist: httpx==0.28.1
+Requires-Dist: pydantic-settings==2.15.0
+Requires-Dist: python-multipart==0.0.32
+Requires-Dist: boto3==1.43.124
+Requires-Dist: pypdf==6.21.4
+Requires-Dist: python-docx==1.2.0
+Requires-Dist: openpyxl==3.1.5
+Requires-Dist: beautifulsoup4==4.15.0
+Requires-Dist: soupsieve==4.0
+Requires-Dist: multidict==6.9.1
+Requires-Dist: headroom-ai==0.38.0
+Requires-Dist: filelock==4.2.1
+Requires-Dist: litellm==1.103.2
+Requires-Dist: opentelemetry-api==1.45.2
+Requires-Dist: huggingface-hub==1.33.0
+Requires-Dist: psycopg[binary]==3.3.6
+Requires-Dist: typer==0.27.2
+Provides-Extra: dev
+Requires-Dist: pytest==9.2.0; extra == "dev"
+Requires-Dist: pytest-asyncio==1.4.0; extra == "dev"
+Requires-Dist: pytest-cov==7.1.0; extra == "dev"
+Requires-Dist: ruff==0.16.9; extra == "dev"
+Requires-Dist: mypy==2.3.1; extra == "dev"
+Requires-Dist: pip-audit==2.10.1; extra == "dev"
+Requires-Dist: bandit==1.9.4; extra == "dev"
+Requires-Dist: pip-tools==7.6.1; extra == "dev"
+Requires-Dist: setuptools==84.1.0; extra == "dev"
+Dynamic: license-file

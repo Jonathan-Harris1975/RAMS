@@ -1,0 +1,3 @@
+[console_scripts]
+rms = repo_mgmt.cli:app
+rms-api = repo_mgmt.api:serve
