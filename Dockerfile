@@ -3,7 +3,7 @@
 # Runtime includes Python, Git, Node.js 24.x, and npm for target validation.
 # ──────────────────────────────────────────────────────────────────────────
 
-FROM node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS node-runtime
+FROM node:26.13.1-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS node-runtime
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Keep the pinned Node 24 runtime and patched npm release together so the
