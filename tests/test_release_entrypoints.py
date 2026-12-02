@@ -32,3 +32,16 @@ def test_release_attestation_fails_on_missing_or_skipped_constituent_checks():
     assert 'needs: [test, performance, lint, docker]' in gate
     assert 'test "$RELEASE_GATE_RESULT" = "success"' in aggregate
     assert 'release-attestation.json' in gate
+
+
+def test_release_checks_exercise_offline_npm_operations():
+    workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+    gate = (ROOT / 'scripts/release_gate.sh').read_text()
+    smoke = (ROOT / 'scripts/verify_npm_runtime.sh').read_text()
+    assert '--network=none -i rams:ci sh -s < scripts/verify_npm_runtime.sh' in workflow
+    assert '--network=none -i "$IMAGE_NAME" sh -s < scripts/verify_npm_runtime.sh' in gate
+    assert 'npm_config_offline=true' in smoke
+    assert 'npm_config_ignore_scripts=true' in smoke
+    assert 'npm pack' in smoke
+    assert 'npm install' in smoke
+    assert 'npm ci' in smoke

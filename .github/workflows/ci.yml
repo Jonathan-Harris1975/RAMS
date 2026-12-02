@@ -166,6 +166,8 @@ jobs:
           persist-credentials: false
       - name: Build Docker image
         run: docker build --target runtime -t rams:ci .
+      - name: Verify offline npm package operations
+        run: docker run --rm --network=none -i rams:ci sh -s < scripts/verify_npm_runtime.sh
       - name: Install pinned Trivy CLI
         run: python scripts/install_ci_tools.py trivy
       - name: Scan production image for fixable high-severity vulnerabilities
