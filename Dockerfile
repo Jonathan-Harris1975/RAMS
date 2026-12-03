@@ -12,7 +12,9 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # fixable HIGH advisories, so overlay the patched releases without leaving the
 # major ranges npm already declares (minimatch -> brace-expansion ^5,
 # node-gyp -> undici ^6). Tar 8 has a different stream API; migrate the pinned
-# npm call sites explicitly and prove archive creation and lockfile installs.
+# npm call sites explicitly. The verify_npm_archive_runtime.sh smoke test
+# exercises the npm pack and local-tgz install path only; it does not validate
+# every patched call site.
 COPY scripts/migrate_npm_tar8.mjs scripts/verify_npm_archive_runtime.sh /tmp/npm-runtime/
 RUN set -eux; \
     npm install --global --no-audit --no-fund npm@11.19.1; \
