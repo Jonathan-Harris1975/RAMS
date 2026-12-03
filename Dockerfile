@@ -11,12 +11,16 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # 11.19.1 still bundles brace-expansion 5.0.9 and undici 6.28.0, which carry
 # fixable HIGH advisories, so overlay the patched releases without leaving the
 # major ranges npm already declares (minimatch -> brace-expansion ^5,
-# node-gyp -> undici ^6), then prove the remediated modules load and npm runs.
+# node-gyp -> undici ^6). Tar 8 has a different stream API; migrate the pinned
+# npm call sites explicitly. The verify_npm_archive_runtime.sh smoke test
+# exercises the npm pack and local-tgz install path only; it does not validate
+# every patched call site.
+COPY scripts/migrate_npm_tar8.mjs scripts/verify_npm_archive_runtime.sh /tmp/npm-runtime/
 RUN set -eux; \
     npm install --global --no-audit --no-fund npm@11.19.1; \
     test "$(npm --version)" = '11.19.1'; \
     npm_root="$(npm root -g)/npm/node_modules"; \
-    for spec in 'brace-expansion@5.0.12' 'undici@6.29.1'; do \
+    for spec in 'brace-expansion@5.0.12' 'undici@6.29.1' 'tar@8.1.0'; do \
         pkg="${spec%@*}"; \
         work="$(mktemp -d)"; \
         npm pack --silent --pack-destination "$work" "$spec" >/dev/null; \
@@ -28,7 +32,9 @@ RUN set -eux; \
     test "$(node -p "require('$npm_root/brace-expansion/package.json').version")" = '5.0.12'; \
     test "$(node -p "require('$npm_root/undici/package.json').version")" = '6.29.1'; \
     node -e "require('$npm_root/brace-expansion'); require('$npm_root/undici')"; \
-    npm --version | grep -Fx '11.19.1'
+    node /tmp/npm-runtime/migrate_npm_tar8.mjs "${npm_root%/node_modules}"; \
+    npm --version | grep -Fx '11.19.1'; \
+    bash /tmp/npm-runtime/verify_npm_archive_runtime.sh
 
 # Debian publishes the fixed source before all architecture binaries. Build the
 # signed Debian security source for this image's architecture; do not suppress
