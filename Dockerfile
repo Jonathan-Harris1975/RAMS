@@ -8,15 +8,16 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Keep the pinned Node 24 runtime and patched npm release together so the
 # production image passes the vulnerability gate and runtime checks. npm
-# 11.19.1 still bundles brace-expansion 5.0.9 and undici 6.28.0, which carry
-# fixable HIGH advisories, so overlay the patched releases without leaving the
-# major ranges npm already declares (minimatch -> brace-expansion ^5,
-# node-gyp -> undici ^6), then prove the remediated modules load and npm runs.
+# 11.19.1 still bundles brace-expansion 5.0.9, undici 6.28.0, and node-tar
+# <8.0.2, which carry fixable HIGH advisories, so overlay the patched releases
+# without leaving the major ranges npm already declares (minimatch ->
+# brace-expansion ^5, node-gyp -> undici ^6, libcipm -> node-tar ^7), then
+# prove the remediated modules load and npm runs.
 RUN set -eux; \
     npm install --global --no-audit --no-fund npm@11.19.1; \
     test "$(npm --version)" = '11.19.1'; \
     npm_root="$(npm root -g)/npm/node_modules"; \
-    for spec in 'brace-expansion@5.0.12' 'undici@6.29.1'; do \
+    for spec in 'brace-expansion@5.0.12' 'undici@6.29.1' 'node-tar@8.0.2'; do \
         pkg="${spec%@*}"; \
         work="$(mktemp -d)"; \
         npm pack --silent --pack-destination "$work" "$spec" >/dev/null; \
@@ -27,7 +28,8 @@ RUN set -eux; \
     done; \
     test "$(node -p "require('$npm_root/brace-expansion/package.json').version")" = '5.0.12'; \
     test "$(node -p "require('$npm_root/undici/package.json').version")" = '6.29.1'; \
-    node -e "require('$npm_root/brace-expansion'); require('$npm_root/undici')"; \
+    test "$(node -p "require('$npm_root/node-tar/package.json').version")" = '8.0.2'; \
+    node -e "require('$npm_root/brace-expansion'); require('$npm_root/undici'); require('$npm_root/node-tar')"; \
     npm --version | grep -Fx '11.19.1'
 
 # Debian publishes the fixed source before all architecture binaries. Build the
