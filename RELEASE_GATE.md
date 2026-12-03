@@ -48,7 +48,7 @@ docker run --rm rams-production-check id -u
 docker run --rm rams-production-check python --version
 docker run --rm rams-production-check git --version
 docker run --rm rams-production-check node --version
-docker run --rm rams-production-check npm --version
+docker run --rm --network=none -i rams-production-check sh -s < scripts/verify_node_script_runtime.sh
 docker run --rm rams-production-check node -e "process.exit(Number(process.versions.node.split('.')[0]) === 24 ? 0 : 1)"
 ```
 
@@ -132,3 +132,11 @@ curl -fsS -X POST \
 ```
 
 Do not run a live-write request until dry-run evidence, release-gate evidence and target-repository validation evidence are all clean. In the current production profile, admitted live-write work may publish validated commits to the governed `rms-qa/*` branch and create a non-draft pull request because `RMS_PUSH_ENABLED=true` and `RMS_CREATE_PR=true`.
+
+For AIMS validation, the production image runs the existing `test` and
+`build` package scripts through the pinned Node executable, without npm.
+Existing exact `npm test` and `npm run build` settings are accepted as legacy
+aliases. npm lifecycle hooks and other npm commands are not silently skipped
+or translated. AIMS test validation requires a trusted dependency tree hydrated
+with the checked-out package-lock.json before RAMS runs; RAMS does not install
+dependencies at runtime. A fresh Git-only bootstrap is not a hydrated target.

@@ -1,34 +1,10 @@
 # ──────────────────────────────────────────────────────────────────────────
 # Repository Automation Management Service — production Docker image
-# Runtime includes Python, Git, Node.js 24.x, and npm for target validation.
+# Runtime includes Python, Git, and Node.js 24.x for target validation.
 # ──────────────────────────────────────────────────────────────────────────
 
 FROM node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS node-runtime
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-
-# Keep the pinned Node 24 runtime and patched npm release together so the
-# production image passes the vulnerability gate and runtime checks. npm
-# 11.19.1 still bundles brace-expansion 5.0.9 and undici 6.28.0, which carry
-# fixable HIGH advisories, so overlay the patched releases without leaving the
-# major ranges npm already declares (minimatch -> brace-expansion ^5,
-# node-gyp -> undici ^6), then prove the remediated modules load and npm runs.
-RUN set -eux; \
-    npm install --global --no-audit --no-fund npm@11.19.1; \
-    test "$(npm --version)" = '11.19.1'; \
-    npm_root="$(npm root -g)/npm/node_modules"; \
-    for spec in 'brace-expansion@5.0.12' 'undici@6.29.1'; do \
-        pkg="${spec%@*}"; \
-        work="$(mktemp -d)"; \
-        npm pack --silent --pack-destination "$work" "$spec" >/dev/null; \
-        tar -xzf "$work"/*.tgz -C "$work"; \
-        rm -rf "${npm_root:?}/${pkg:?}"; \
-        mv "$work/package" "$npm_root/$pkg"; \
-        rm -rf "${work:?}"; \
-    done; \
-    test "$(node -p "require('$npm_root/brace-expansion/package.json').version")" = '5.0.12'; \
-    test "$(node -p "require('$npm_root/undici/package.json').version")" = '6.29.1'; \
-    node -e "require('$npm_root/brace-expansion'); require('$npm_root/undici')"; \
-    npm --version | grep -Fx '11.19.1'
 
 # Debian publishes the fixed source before all architecture binaries. Build the
 # signed Debian security source for this image's architecture; do not suppress
@@ -88,12 +64,9 @@ RUN dpkg -i /tmp/libexpat1-security.deb \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libexpat1)" ge '2.5.0-1+deb12u5' \
     && rm /tmp/libexpat1-security.deb
 
-# Bring in Node.js 24.x and npm without relying on distro packages that may lag
-# below the required major version for the SEO/AEO/GEO validation command.
+# Only the pinned Node.js binary is required for AIMS package-script validation.
+# Do not copy npm, npx, or their bundled archive libraries into production.
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
-RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
-    && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
 COPY --from=builder /install /usr/local
 COPY --from=builder /build/repo_mgmt ./repo_mgmt/
@@ -116,7 +89,6 @@ RUN useradd --create-home --shell /bin/bash rms \
     && python --version \
     && git --version \
     && node --version \
-    && npm --version \
     && node -e "process.exit(Number(process.versions.node.split('.')[0]) === 24 ? 0 : 1)"
 
 USER rms
@@ -201,7 +173,7 @@ ENV RMS_REPO_BOOTSTRAP_ENABLED=true \
     RMS_GIT_OUTPUT_MAX_BYTES=65536
 
 ENV RMS_WEBSITE_VALIDATION_COMMANDS="python3 scripts/inject_partials.py --validate && python3 scripts/sync_redirects.py --check && python3 scripts/check_crawlers.py"
-ENV RMS_AIMS_VALIDATION_COMMANDS="npm test && npm run build"
+ENV RMS_AIMS_VALIDATION_COMMANDS="node --run test && node --run build"
 
 ENV RMS_VALIDATION_TIMEOUT_SECONDS=240 \
     RMS_VALIDATION_OUTPUT_MAX_LINES=120 \

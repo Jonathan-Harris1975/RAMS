@@ -338,14 +338,13 @@ def _validation_runtime_details() -> dict[str, object]:
     python_ok, python_version = _version_output("python --version")
     git_ok, git_version = _version_output("git --version")
     node_ok, node_version = _version_output("node --version")
-    npm_ok, npm_version = _version_output("npm --version")
     node_ok = node_ok and _node_major_ok(node_version)
     details: dict[str, object] = {
-        "ready": python_ok and git_ok and node_ok and npm_ok,
+        "ready": python_ok and git_ok and node_ok,
         "python": python_version,
         "git": git_version,
         "node": node_version,
-        "npm": npm_version,
+        "node_script_runner": "node --run",
     }
     _runtime_details_cache = (now, details)
     return dict(details)

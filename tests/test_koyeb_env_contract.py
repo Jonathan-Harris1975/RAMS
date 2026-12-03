@@ -37,7 +37,7 @@ EXPECTED_IMAGE_DEFAULTS = {
     "R2_REGION": "auto",
     "RMS_AIMS_REPO_BRANCH": "main",
     "RMS_AIMS_REPO_PATH": "/tmp/rams-repos/aims",
-    "RMS_AIMS_VALIDATION_COMMANDS": "npm test && npm run build",
+    "RMS_AIMS_VALIDATION_COMMANDS": "node --run test && node --run build",
     "RMS_ALLOW_UNAUTHENTICATED_DEV": "false",
     "RMS_BUSY_RETRY_AFTER_SECONDS": "60",
     "RMS_CREATE_PR": "true",

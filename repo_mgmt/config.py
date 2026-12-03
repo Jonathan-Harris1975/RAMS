@@ -206,8 +206,8 @@ class Settings(BaseSettings):
     rms_github_api_max_retries: int = Field(default=2, ge=0, le=4)
 
     # ── Per-target validation commands (split on " && ") ──────────────────
-    rms_aims_validation_commands: str = "npm test && npm run build"
-    rms_seo_validation_commands: str = "npm test && npm run build"  # legacy alias
+    rms_aims_validation_commands: str = "node --run test && node --run build"
+    rms_seo_validation_commands: str = "node --run test && node --run build"  # legacy alias
     rms_website_validation_commands: str = (
         "python3 scripts/inject_partials.py --validate"
         " && python3 scripts/sync_redirects.py --check"

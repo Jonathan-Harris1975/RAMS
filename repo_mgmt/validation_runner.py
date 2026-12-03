@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import json
 import shlex
 from typing import TYPE_CHECKING
 
@@ -46,6 +47,72 @@ def _argv_for_validation(cmd: str) -> list[str]:
     return argv
 
 
+_LEGACY_NODE_SCRIPTS = {
+    ("npm", "test"): "test",
+    ("npm", "run", "build"): "build",
+}
+_GOVERNED_NODE_SCRIPTS = {"test", "build"}
+
+
+def _check_target_dependencies(cwd: Path) -> None:
+    """Refuse cold or mismatched targets instead of silently installing packages."""
+    message = (
+        "target dependencies are not hydrated for the checked-out package-lock.json; "
+        "require a trusted npm-ci checkout (RAMS does not install dependencies at runtime)"
+    )
+    try:
+        expected = json.loads((cwd / "package-lock.json").read_text(encoding="utf-8"))
+        actual = json.loads((cwd / "node_modules" / ".package-lock.json").read_text(encoding="utf-8"))
+        if expected["lockfileVersion"] != 3 or actual["lockfileVersion"] != 3:
+            raise ValueError(message)
+        expected_packages = expected["packages"]
+        actual_packages = actual["packages"]
+        fields = ("version", "resolved", "integrity")
+        if not isinstance(expected_packages, dict) or not isinstance(actual_packages, dict):
+            raise ValueError(message)
+        for name, target in expected_packages.items():
+            if not name:
+                continue
+            if not name.startswith("node_modules/") or ".." in Path(name).parts:
+                raise ValueError(message)
+            installed = actual_packages.get(name)
+            if installed is None and target.get("optional") is True:
+                continue
+            if (
+                not isinstance(installed, dict)
+                or any(target.get(key) != installed.get(key) for key in fields)
+                or not (cwd / name / "package.json").is_file()
+            ):
+                raise ValueError(message)
+        if any(name not in expected_packages for name in actual_packages):
+            raise ValueError(message)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
+        raise ValueError(message) from exc
+
+
+def _node_script_argv(argv: list[str], cwd: Path) -> list[str]:
+    """Translate only the two former AIMS validators; never install at runtime."""
+    script = _LEGACY_NODE_SCRIPTS.get(tuple(argv))
+    if script is None and len(argv) == 3 and argv[:2] == ["node", "--run"]:
+        script = argv[2] if argv[2] in _GOVERNED_NODE_SCRIPTS else None
+    if script is None:
+        if Path(argv[0]).name in {"npm", "npx"}:
+            raise ValueError("npm/npx are not available; use a supported validation command")
+        return argv
+    try:
+        package = json.loads((cwd / "package.json").read_text(encoding="utf-8"))
+        scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
+    except (OSError, ValueError) as exc:
+        raise ValueError("validation requires a readable target package.json") from exc
+    if not isinstance(scripts, dict) or not isinstance(scripts.get(script), str) or not scripts[script].strip():
+        raise ValueError(f"target package.json is missing its {script} script")
+    if f"pre{script}" in scripts or f"post{script}" in scripts:
+        raise ValueError(f"node --run does not emulate npm lifecycle hooks for {script}")
+    if script == "test":
+        _check_target_dependencies(cwd)
+    return ["node", "--run", script]
+
+
 def _run_command(
     cmd: str,
     cwd: Path,
@@ -55,7 +122,7 @@ def _run_command(
 ) -> tuple[int, str, bool]:
     """Run one operator-configured command as explicit argv with bounded diagnostics."""
     try:
-        argv = _argv_for_validation(cmd)
+        argv = _node_script_argv(_argv_for_validation(cmd), cwd)
     except ValueError as exc:
         return 2, f"VALIDATION CONFIG ERROR: {exc}", False
     result = run_bounded(

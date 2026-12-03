@@ -148,7 +148,7 @@ def install_ready_validation_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
             "python": "Python test",
             "git": "git version test",
             "node": "v24.21.0",
-            "npm": "10.0.0",
+            "node_script_runner": "node --run",
         },
     )
 
@@ -864,3 +864,25 @@ def test_operational_excellence_reports_audit_verification(
     assert payload["releaseId"] == "release-123"
     assert payload["auditStorage"]["verified"] is True
     assert payload["auditStorage"]["reportRetentionDays"] == 180
+
+
+def test_validation_runtime_checks_node_without_needing_npm(monkeypatch):
+    commands = []
+
+    def version_output(command):
+        commands.append(command)
+        return True, {
+            "python --version": "Python 3.14.8",
+            "git --version": "git version 2.39.5",
+            "node --version": "v24.21.0",
+        }[command]
+
+    monkeypatch.setattr(api_mod, "_get_cfg", lambda: None)
+    monkeypatch.setattr(api_mod, "_runtime_details_cache", None)
+    monkeypatch.setattr(api_mod, "_version_output", version_output)
+
+    details = api_mod._validation_runtime_details()
+
+    assert details["ready"] is True
+    assert details["node_script_runner"] == "node --run"
+    assert commands == ["python --version", "git --version", "node --version"]

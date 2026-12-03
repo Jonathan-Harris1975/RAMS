@@ -70,3 +70,78 @@ def test_command_substitution_is_rejected(tmp_path: Path) -> None:
     assert result.passed is False
     assert result.return_code == 2
     assert "shell control syntax" in result.output_tail
+
+
+def _node_fixture(tmp_path):
+    manifest = tmp_path / "package.json"
+    manifest.write_text('{"scripts":{"test":"node --test *.test.js","build":"node build.js"}}')
+    lockfile = tmp_path / "package-lock.json"
+    lockfile.write_text(
+        '{"lockfileVersion":3,"packages":{"node_modules/fixture":{"version":"1.0.0"}}}'
+    )
+    (tmp_path / "build.js").write_text('console.log("NODE_BUILD_PASSED");')
+    return manifest, lockfile
+
+
+def test_legacy_node_script_commands_validate_hydrated_checkout(tmp_path):
+    import shutil
+
+    import pytest
+
+    if not shutil.which("node"):
+        pytest.skip("Node is exercised by the production image smoke")
+    _, lockfile = _node_fixture(tmp_path)
+    fixture = tmp_path / "node_modules" / "fixture"
+    fixture.mkdir(parents=True)
+    (fixture.parent / ".package-lock.json").write_text(lockfile.read_text())
+    (fixture / "package.json").write_text('{"name":"fixture","version":"1.0.0"}')
+    (fixture / "index.js").write_text("module.exports = 42;")
+    (tmp_path / "sample.test.js").write_text(
+        'require("node:assert/strict").equal(require("fixture"), 42);'
+    )
+
+    result = run_commands(["npm test", "npm run build"], cwd=tmp_path)
+
+    assert result.passed, result.output_tail
+    assert "NODE_BUILD_PASSED" in result.output_tail
+
+
+def test_node_test_fails_closed_without_hydrated_lock(tmp_path):
+    _node_fixture(tmp_path)
+
+    result = run_commands(["node --run test"], cwd=tmp_path)
+
+    assert not result.passed
+    assert "not hydrated" in result.output_tail
+
+
+def test_node_test_fails_closed_when_installed_lock_is_stale(tmp_path):
+    _node_fixture(tmp_path)
+    fixture = tmp_path / "node_modules" / "fixture"
+    fixture.mkdir(parents=True)
+    (fixture / "package.json").write_text('{"name":"fixture","version":"0.1.0"}')
+    (fixture.parent / ".package-lock.json").write_text(
+        '{"lockfileVersion":3,"packages":{"node_modules/fixture":{"version":"0.1.0"}}}'
+    )
+
+    result = run_commands(["npm test"], cwd=tmp_path)
+
+    assert not result.passed
+    assert "not hydrated" in result.output_tail
+
+
+def test_governed_node_script_does_not_silently_skip_npm_hooks(tmp_path):
+    manifest, _ = _node_fixture(tmp_path)
+    manifest.write_text('{"scripts":{"build":"node build.js","prebuild":"node prebuild.js"}}')
+
+    result = run_commands(["npm run build"], cwd=tmp_path)
+
+    assert not result.passed
+    assert "does not emulate npm lifecycle hooks" in result.output_tail
+
+
+def test_unrecognized_legacy_npm_command_is_not_remapped(tmp_path):
+    result = run_commands(["npm run lint"], cwd=tmp_path)
+
+    assert not result.passed
+    assert "npm/npx are not available" in result.output_tail
