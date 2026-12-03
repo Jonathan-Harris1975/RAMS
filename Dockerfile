@@ -11,7 +11,11 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # 11.19.1 still bundles brace-expansion 5.0.9, undici 6.28.0, and tar
 # 7.5.22, which carry fixable HIGH advisories, so overlay the patched releases
 # (brace-expansion ^5, undici ^6, and tar 8.0.2), then prove the remediated
-# modules load and npm runs.
+# modules load and npm runs. tar 8.0.2 is the required floor, not a casual
+# major bump: CVE-2026-140240 is fixed only in tar >= 8.0.2, so the 7 -> 8
+# jump is forced. npm's bundled libcipm packs and unpacks with tar, so a
+# functional smoke step below exercises tar through npm; a breaking 8.x API
+# fails the build here instead of in production.
 RUN set -eux; \
     npm install --global --no-audit --no-fund npm@11.19.1; \
     test "$(npm --version)" = '11.19.1'; \
@@ -29,6 +33,11 @@ RUN set -eux; \
     test "$(node -p "require('$npm_root/undici/package.json').version")" = '6.29.1'; \
     test "$(node -p "require('$npm_root/tar/package.json').version")" = '8.0.2'; \
     node -e "require('$npm_root/brace-expansion'); require('$npm_root/undici'); require('$npm_root/tar')"; \
+    smoke="$(mktemp -d)"; \
+    printf '{"name":"tar-smoke","version":"1.0.0","private":true}\n' > "$smoke/package.json"; \
+    npm install --silent --no-audit --no-fund --no-save --prefix "$smoke" tar@8.0.2 >/dev/null; \
+    test "$(node -p "require('$smoke/node_modules/tar/package.json').version")" = '8.0.2'; \
+    rm -rf "$smoke"; \
     npm --version | grep -Fx '11.19.1'
 
 # Debian publishes the fixed source before all architecture binaries. Build the
