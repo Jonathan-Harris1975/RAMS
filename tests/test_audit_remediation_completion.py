@@ -51,7 +51,7 @@ class Github:
             return [] if self.pr is None else [{'number': 7}]
         if '/pulls/7' in path:
             return self.pr
-        if '/actions/runs?' in path:
+        if '/actions/workflows/' in path:
             sha = path.split('head_sha=')[1].split('&')[0]
             names = ['AIMS CI', 'CodeQL', 'Security and repository quality', 'Item 6 hardening']
             if sha == 'c' * 40:
@@ -67,7 +67,7 @@ def setup():
         rms_report_max_bytes=4194304, repo_url_for=lambda _: 'https://github.com/Jonathan-Harris1975/AIMS',
         repo_branch_for=lambda _: 'main')
     storage, github = Storage(), Github()
-    return AuditRemediation(cfg, storage, github, lambda *args: github.production), storage, github
+    return AuditRemediation(cfg, storage, github, lambda _repo, _pipeline, sha, _paths: sha if github.production else None), storage, github
 
 
 def task(index=1):
@@ -144,9 +144,9 @@ def test_latest_current_production_revision_must_match_completed_repair():
     service.github=lambda method,path,body=None: ([
         {'id':2,'sha':'d'*40,'environment':'production-zeroth-kara/aims','creator':{'login':'koyeb[bot]'}},
         {'id':1,'sha':'c'*40,'environment':'production-zeroth-kara/aims','creator':{'login':'koyeb[bot]'}}
-    ] if '/deployments?' in path else [{'state':'success'}])
-    assert not service._live_revision('Jonathan-Harris1975/AIMS','content','c'*40)
-    assert service._live_revision('Jonathan-Harris1975/AIMS','content','d'*40)
+    ] if '/deployments?' in path else ({} if '/compare/' in path else [{'state':'success'}]))
+    assert not service._live_revision('Jonathan-Harris1975/AIMS','content','c'*40, {'services/1.js'})
+    assert service._live_revision('Jonathan-Harris1975/AIMS','content','d'*40, {'services/1.js'}) == 'd'*40
 
 
 def test_missing_acceptance_is_reported_without_external_dispatch():
@@ -284,3 +284,125 @@ def test_legacy_correction_publication_recovers_after_interrupted_completion_wri
     assert result['status'] == 'completed'
     assert service.read('qa-suite/reports/remediation/content/legacy/completion.json')['futureGuidance']
     assert not github.events
+
+
+def test_checks_recover_exact_workflow_evidence_after_unrelated_fanout():
+    service, _, _ = setup()
+    sha = 'c' * 40
+    calls = []
+    def get(method, path, body=None):
+        calls.append(path)
+        assert '/actions/workflows/koyeb-deployment-watch.yml/runs?' in path
+        assert f'head_sha={sha}' in path
+        run = {'id': 1, 'name': 'Koyeb production deployment watch', 'event': 'workflow_run',
+               'head_sha': sha, 'status': 'completed', 'conclusion': 'success'}
+        return {'total_count': 2, 'workflow_runs': [run, {**run, 'id': 2, 'conclusion': 'skipped'}]}
+    service.github = get
+    assert service._checks('Jonathan-Harris1975/AIMS', sha, {'Koyeb production deployment watch'})
+    assert len(calls) == 1
+
+
+def test_checks_require_explicit_integer_count_when_exact_workflow_page_is_full():
+    service, _, _ = setup()
+    sha = 'c' * 40
+    run = {'name': 'Website deployed integration', 'event': 'workflow_run', 'head_sha': sha,
+           'status': 'completed', 'conclusion': 'success'}
+    runs = [{**run, 'id': i + 1} for i in range(100)]
+    for response, expected in (
+        ({'total_count': 100, 'workflow_runs': runs}, True),
+        ({'workflow_runs': runs}, False),
+        ({'total_count': 101, 'workflow_runs': runs}, False),
+        ({'total_count': 100.0, 'workflow_runs': runs}, False),
+        ({'total_count': '100', 'workflow_runs': runs}, False),
+        ({'total_count': None, 'workflow_runs': runs}, False),
+        ({'total_count': 101, 'workflow_runs': [*runs, {**run, 'id': 101}]}, False),
+        ({'workflow_runs': runs[:-1]}, True),
+    ):
+        service.github = lambda *_: response
+        assert service._checks('Jonathan-Harris1975/jonathan-harris-website', sha, {'Website deployed integration'}) is expected
+
+
+def test_checks_reject_wrong_sha_truncated_evidence_and_newer_failure():
+    service, _, _ = setup()
+    sha = 'c' * 40
+    run = {'id': 1, 'name': 'Website deployed integration', 'event': 'workflow_run',
+           'head_sha': sha, 'status': 'completed', 'conclusion': 'success'}
+    for response in (
+        {'total_count': 101, 'workflow_runs': [run]},
+        {'workflow_runs': [{**run, 'head_sha': 'd' * 40}]},
+        {'workflow_runs': [run, {**run, 'id': 2, 'conclusion': 'failure'}]},
+        {'workflow_runs': [run, {**run, 'id': 2, 'status': 'in_progress', 'conclusion': None}]},
+        {'workflow_runs': [{**run, 'event': 'pull_request'}]},
+    ):
+        service.github = lambda *_: response
+        assert not service._checks('Jonathan-Harris1975/jonathan-harris-website', sha, {'Website deployed integration'})
+
+
+def test_deployed_descendant_requires_complete_comparison_unchanged_scope_and_own_green_gate(monkeypatch):
+    service, _, _ = setup()
+    sha, later = 'c' * 40, 'd' * 40
+    paths = {'services/1.js', 'test/rams-audit-example.test.js'}
+    comparison = {'status': 'ahead', 'merge_base_commit': {'sha': sha}, 'ahead_by': 3,
+                  'files': [{'filename': 'docs/notes.md'}]}
+    class WebsiteClient:
+        def __init__(self, **options): pass
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def get(self, url):
+            assert url == 'https://jonathan-harris.online/release.json'
+            return SimpleNamespace(content=b'{}', raise_for_status=lambda: None, json=lambda: {'commit_sha': later})
+    monkeypatch.setattr('repo_mgmt.audit_remediation.httpx.Client', WebsiteClient)
+    def get(method, path, body=None):
+        if '/deployments?' in path:
+            return [{'id': 2, 'sha': later, 'environment': 'production-zeroth-kara/aims',
+                     'creator': {'login': 'koyeb[bot]'}}]
+        if '/statuses?' in path:
+            return [{'state': 'success'}]
+        assert path.endswith(f'/compare/{sha}...{later}')
+        return comparison
+    service.github = get
+    base = dict(comparison)
+    for pipeline in ('content', 'website'):
+        comparison.update(base)
+        deployment = 'Koyeb production deployment watch' if pipeline == 'content' else 'Website deployed integration'
+        service._checks = lambda repo, revision, names: revision == later and names == {deployment}
+        assert service._live_revision('Jonathan-Harris1975/AIMS', pipeline, sha, paths) == later
+        for invalid in (
+            {'status': 'diverged'},
+            {'merge_base_commit': {'sha': 'b' * 40}},
+            {'files': [{'filename': 'services/1.js'}]},
+            {'files': [{'filename': 'docs/revert.md', 'previous_filename': 'test/rams-audit-example.test.js'}]},
+            {'files': [{'filename': 'docs/notes.md'}] * 300},
+            {'files': None},
+        ):
+            comparison.update(base)
+            comparison.update(invalid)
+            assert not service._live_revision('Jonathan-Harris1975/AIMS', pipeline, sha, paths)
+        comparison.update(base)
+        service._checks = lambda *_: False
+        assert not service._live_revision('Jonathan-Harris1975/AIMS', pipeline, sha, paths)
+
+
+def test_operation_evidence_recovers_exact_immutable_claim_without_replay_or_storage_changes():
+    service, storage, github = setup()
+    for pipeline in ('website', 'content'):
+        run_id = f'run-evidence-{pipeline}'
+        audit_key = f'audits/{pipeline}/2026-12/session/{pipeline}-audit.json'
+        service.register(pipeline, run_id, {'sourceAuditKey': audit_key}, [task()])
+        original = dict(storage.objects)
+        event_count = len(github.events)
+        evidence = service.operation_evidence(pipeline, run_id, audit_key)
+        assert evidence['remediationStatusUrl'] == f'/remediation/{pipeline}/{run_id}'
+        assert evidence['receiptRecoveredFrom'] == 'durable_remediation_state'
+        assert not service.operation_evidence(pipeline, run_id, audit_key + '.different')
+        assert not service.operation_evidence(pipeline, run_id + '-different', audit_key)
+        assert not service.operation_evidence('unrelated', run_id, audit_key)
+        assert not service.operation_evidence(pipeline, run_id, None)
+        assert len(github.events) == event_count
+        assert storage.objects == original
+        key = evidence['remediationStateKey']
+        state = service.read(key)
+        service.write(key, {**state, 'runId': 'other'})
+        assert not service.operation_evidence(pipeline, run_id, audit_key)
+        service.write(key, {**state, 'repository': 'another-owner/another-repo'})
+        assert not service.operation_evidence(pipeline, run_id, audit_key)

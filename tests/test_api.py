@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -864,3 +866,65 @@ def test_operational_excellence_reports_audit_verification(
     assert payload["releaseId"] == "release-123"
     assert payload["auditStorage"]["verified"] is True
     assert payload["auditStorage"]["reportRetentionDays"] == 180
+
+
+@pytest.mark.parametrize("pipeline", ["website", "content"])
+def test_audit_operation_receipt_recovers_from_exact_registered_state(monkeypatch, repo_dirs, pipeline) -> None:
+    cfg = make_settings(repo_dirs,
+                        RMS_WEBSITE_REPO_URL="https://github.com/Jonathan-Harris1975/jonathan-harris-website",
+                        RMS_AIMS_REPO_URL="https://github.com/Jonathan-Harris1975/AIMS")
+    storage = MagicMock()
+    key = "original-audit-idempotency-key"
+    operation_id = hashlib.sha256(key.encode()).hexdigest()
+    run_id = "registered-run"
+    audit_key = f"audits/{pipeline}/2026-12/session/immutable-audit.json"
+    path_prefix = f"{cfg.rms_report_prefix}/operations/v1/{operation_id}"
+    request_digest = hashlib.sha256(json.dumps(
+        {"pipeline": pipeline, "auditJsonKey": audit_key, "dryRun": False},
+        sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    from repo_mgmt.github_pr import parse_github_repo
+    repo = "/".join(parse_github_repo(cfg.repo_url_for(pipeline)))
+    state_key = f"{cfg.rms_report_prefix}/remediation/{pipeline}/{run_id}/state.json"
+    records = {
+        f"{path_prefix}/claim.json": {"operationId": operation_id, "requestDigest": request_digest,
+                                    "pipeline": pipeline, "runId": run_id, "auditJsonKey": audit_key,
+                                    "targetSha": "c" * 40, "attempt": 1},
+        state_key: {"schemaVersion": "audit-remediation-run/v1", "pipeline": pipeline,
+                    "runId": run_id, "auditJsonKey": audit_key, "auditDigest": "b" * 64,
+                    "repository": repo, "status": "running"},
+    }
+
+    def read_object(_bucket, object_key, _budget):
+        if object_key not in records:
+            raise api_mod.R2Error("not found")
+        return json.dumps(records[object_key]).encode()
+
+    storage.put_object_if_absent.return_value = False
+    storage.get_object_limited.side_effect = read_object
+    storage.object_exists.side_effect = lambda _bucket, object_key: object_key in records
+    monkeypatch.setattr(api_mod, "_get_cfg", lambda: cfg)
+    monkeypatch.setattr(api_mod, "_get_r2", lambda: storage)
+    monkeypatch.setattr(api_mod, "_auth_error_response", lambda *_: None)
+    monkeypatch.setattr(api_mod.GitManager, "current_head", lambda *_: "c" * 40)
+    client = TestClient(api_mod.app)
+    try:
+        observed = client.get(f"/operations/{operation_id}")
+        assert observed.status_code == 200
+        assert observed.json()["state"] == "AWAITING_REMEDIATION"
+        assert observed.json()["remediationStatusUrl"] == f"/remediation/{pipeline}/{run_id}"
+        claim, replay = api_mod._claim_live_operation(pipeline, "unused-new-run", key, audit_key)
+        assert claim is None
+        assert replay.status_code == 202
+        assert json.loads(replay.body)["terminalResult"] == "awaiting_remediation"
+        assert replay.headers["X-Run-Id"] == run_id
+        records[state_key]["auditJsonKey"] += "-different"
+        observed = client.get(f"/operations/{operation_id}")
+        assert observed.status_code == 202
+        assert observed.json()["state"] == "UNKNOWN"
+        with pytest.raises(api_mod.AdmissionError):
+            api_mod._claim_live_operation(pipeline, "unused-new-run", key, audit_key)
+    finally:
+        client.close()
+    assert not storage.put_object.called
+    assert storage.put_object_if_absent.call_count == 2

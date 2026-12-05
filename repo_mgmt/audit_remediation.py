@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import httpx
 
-from repo_mgmt.github_pr import parse_github_repo
+from repo_mgmt.github_pr import GitHubPullRequestError, parse_github_repo
 
 _LOCKS = {pipeline: threading.RLock() for pipeline in ("website", "content")}
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -25,6 +25,17 @@ _REQUIRED = {
     "content": {"AIMS CI", "CodeQL", "Security and repository quality", "Item 6 hardening"},
 }
 _DEPLOYMENT = {"website": "Website deployed integration", "content": "Koyeb production deployment watch"}
+_WORKFLOW_FILES = {
+    "AIMS CI": "ci.yml",
+    "Production readiness": "production-readiness.yml",
+    "CodeQL": "codeql.yml",
+    "Security and repository quality": "security.yml",
+    "Item 6 hardening": "item6-hardening.yml",
+    "Website deployed integration": "deployed-integration.yml",
+    "Koyeb production deployment watch": "koyeb-deployment-watch.yml",
+}
+_CHECK_EVENTS = {"pull_request", "push", "workflow_run", "workflow_dispatch"}
+_DEPLOYMENT_EVENTS = {"workflow_run", "push", "workflow_dispatch"}
 
 
 def digest(value: Any) -> str:
@@ -53,7 +64,7 @@ def protected(path: str) -> bool:
 
 
 class AuditRemediation:
-    def __init__(self, cfg: Any, r2: Any, github: Callable[..., Any] | None = None, live_revision: Callable[..., bool] | None = None):
+    def __init__(self, cfg: Any, r2: Any, github: Callable[..., Any] | None = None, live_revision: Callable[..., str | None] | None = None):
         self.cfg, self.r2 = cfg, r2
         self.github = github or self._github
         self.live_revision = live_revision or self._live_revision
@@ -81,6 +92,26 @@ class AuditRemediation:
             return self.r2.put_object_if_absent(self.cfg.r2_bucket_audits, key, body)
         self.r2.put_object(self.cfg.r2_bucket_audits, key, body, content_type="application/json")
         return True
+
+    def operation_evidence(self, pipeline: str | None, run_id: str | None, audit_key: str | None) -> dict[str, Any] | None:
+        """Recover proof of an admitted audit without dispatching or changing storage."""
+        if (not isinstance(pipeline, str) or pipeline not in _REQUIRED
+                or not isinstance(run_id, str) or not isinstance(audit_key, str) or not audit_key):
+            return None
+        try:
+            state_key = f"{prefix(self.cfg, pipeline, run_id)}/state.json"
+            state = self.read(state_key)
+            repository = "/".join(parse_github_repo(self.cfg.repo_url_for(pipeline)))
+        except (GitHubPullRequestError, KeyError, OSError, ValueError):
+            return None
+        if (state.get("schemaVersion") != "audit-remediation-run/v1"
+                or state.get("pipeline") != pipeline or state.get("runId") != run_id
+                or state.get("auditJsonKey") != audit_key or state.get("repository") != repository
+                or not re.fullmatch(r"[0-9a-f]{64}", str(state.get("auditDigest") or ""))
+                or state.get("status") not in {"pending", "running", "attention_required", "completed"}):
+            return None
+        return {"remediationStatusUrl": f"/remediation/{pipeline}/{run_id}",
+                "remediationStateKey": state_key, "receiptRecoveredFrom": "durable_remediation_state"}
 
     def status(self, pipeline: str, run_id: str) -> dict[str, Any]:
         """Read status, repairing only the known pre-v2 deferred-guidance mapping."""
@@ -293,15 +324,20 @@ class AuditRemediation:
         merged_sha = pr.get("merge_commit_sha", "")
         if not _SHA.fullmatch(merged_sha):
             raise ValueError("merged SHA missing")
-        if not self._checks(repository, merged_sha, {_DEPLOYMENT[pipeline]}) or not self.live_revision(repository, pipeline, merged_sha):
+        deployment_check = _DEPLOYMENT[pipeline]
+        live_sha = (self.live_revision(repository, pipeline, merged_sha, paths)
+                    if self._checks(repository, merged_sha, {deployment_check}) else None)
+        if not isinstance(live_sha, str) or not _SHA.fullmatch(live_sha):
             batch["status"] = "awaiting_production_verification"
             return
+        batch.pop("blocker", None)
         batch.update({"status": "verified", "mergeSha": merged_sha, "verifiedAt": time.time(),
-                      "verification": {"sourceHeadChecks": sorted(_REQUIRED[pipeline]), "productionCheck": _DEPLOYMENT[pipeline],
-                                       "regressionTestPath": plan["regressionTestPath"]}})
+                      "verification": {"sourceHeadChecks": sorted(_REQUIRED[pipeline]), "productionCheck": deployment_check,
+                                       "deployedSha": live_sha, "regressionTestPath": plan["regressionTestPath"]}})
         self.write(batch["planKey"].removesuffix(".json") + "/verified.json",
                    {"schemaVersion": "audit-remediation-verification/v1", "repository": repository,
-                    "batchId": batch["id"], "mergeSha": merged_sha, "verifiedAt": time.time()}, create=True)
+                    "batchId": batch["id"], "mergeSha": merged_sha, "deployedSha": live_sha,
+                    "verifiedAt": batch["verifiedAt"]}, create=True)
 
     def _publish_progress(self, state: dict[str, Any], root: str) -> None:
         if state.get("status") == "completed":
@@ -332,41 +368,81 @@ class AuditRemediation:
         if latest.get("runId") == state["runId"]:
             self.write(latest_key, report)
 
-    def _live_revision(self, repository: str, pipeline: str, sha: str) -> bool:
+    def _live_revision(self, repository: str, pipeline: str, sha: str, paths: set[str]) -> str | None:
         if pipeline == "website":
             # Fixed governed origin; an audit/model URL cannot choose this probe.
             with httpx.Client(timeout=15, follow_redirects=False) as client:
                 response = client.get("https://jonathan-harris.online/release.json")
                 response.raise_for_status()
                 if len(response.content) > 65536:
-                    return False
-                return response.json().get("commit_sha") == sha
-        deployments = self.github("GET", f"/repos/{repository}/deployments?per_page=100")
-        if not isinstance(deployments, list):
-            return False
-        production = [d for d in deployments if d.get("environment") == "production-zeroth-kara/aims"
-                      and d.get("creator", {}).get("login") == "koyeb[bot]"]
-        if not production:
-            return False
-        latest = max(production, key=lambda d: int(d.get("id", 0)))
-        if latest.get("sha") != sha:
-            return False
-        statuses = self.github("GET", f"/repos/{repository}/deployments/{latest['id']}/statuses?per_page=10")
-        return bool(statuses) and statuses[0].get("state") == "success"
+                    return None
+                current = response.json().get("commit_sha")
+        else:
+            environment = "production-zeroth-kara/aims"
+            deployments = self.github("GET", f"/repos/{repository}/deployments?environment={quote(environment, safe='')}&per_page=100")
+            if not isinstance(deployments, list):
+                return None
+            production = [d for d in deployments if d.get("environment") == environment
+                          and d.get("creator", {}).get("login") == "koyeb[bot]"]
+            if not production:
+                return None
+            latest = max(production, key=lambda d: int(d.get("id", 0)))
+            statuses = self.github("GET", f"/repos/{repository}/deployments/{latest['id']}/statuses?per_page=10")
+            if not isinstance(statuses, list) or not statuses or statuses[0].get("state") != "success":
+                return None
+            current = latest.get("sha")
+        if not isinstance(current, str) or not _SHA.fullmatch(current):
+            return None
+        if current == sha:
+            return current
+        # If another healthy revision arrived before the sweeper, only accept
+        # it when immutable comparison proves the repair is still present. Do
+        # not accept a divergent, reverted, in-scope modified or truncated diff.
+        comparison = self.github("GET", f"/repos/{repository}/compare/{sha}...{current}")
+        if not isinstance(comparison, dict) or comparison.get("status") != "ahead":
+            return None
+        base, ahead = comparison.get("merge_base_commit"), comparison.get("ahead_by")
+        if not isinstance(base, dict) or base.get("sha") != sha or type(ahead) is not int or ahead < 1:
+            return None
+        files = comparison.get("files")
+        # The Compare API returns at most 300 files per response and provides no
+        # total_count equivalent to confirm completeness, so treat 300 as a
+        # fail-closed truncation guardrail rather than a complete diff.
+        if not isinstance(files, list) or len(files) >= 300:
+            return None
+        for row in files:
+            if not isinstance(row, dict) or not isinstance(row.get("filename"), str) or row["filename"] in paths:
+                return None
+            previous = row.get("previous_filename")
+            if previous is not None and (not isinstance(previous, str) or previous in paths):
+                return None
+        return current if self._checks(repository, current, {_DEPLOYMENT[pipeline]}) else None
 
     def _checks(self, repository: str, sha: str, names: set[str]) -> bool:
-        response = self.github("GET", f"/repos/{repository}/actions/runs?head_sha={sha}&per_page=100")
-        runs = response.get("workflow_runs") if isinstance(response, dict) else None
-        if not isinstance(runs, list) or len(runs) >= 100:
+        # Noisy workflow_run fan-out can fill the global exact-SHA listing
+        # before the relevant run is visible. Query the governed workflow file,
+        # not same-name lookalikes, separately for each of the required checks.
+        if not _SHA.fullmatch(sha) or not names or not names <= _WORKFLOW_FILES.keys():
             return False
-        latest: dict[str, Any] = {}
-        for run in runs:
-            if (run.get("name") in names and run.get("head_sha") == sha
-                    and run.get("event") in {"pull_request", "push", "workflow_run", "workflow_dispatch"}):
-                previous = latest.get(run["name"])
-                if previous is None or run.get("id", 0) > previous.get("id", 0):
-                    latest[run["name"]] = run
-        return set(latest) == names and all(r.get("status") == "completed" and r.get("conclusion") == "success" for r in latest.values())
+        for name in sorted(names):
+            workflow = _WORKFLOW_FILES[name]
+            events = _DEPLOYMENT_EVENTS if name in _DEPLOYMENT.values() else _CHECK_EVENTS
+            response = self.github("GET", f"/repos/{repository}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100")
+            runs = response.get("workflow_runs") if isinstance(response, dict) else None
+            if not isinstance(runs, list) or len(runs) > 100:
+                return False
+            # A full page is ambiguous unless GitHub confirms the included count.
+            total_count = response.get("total_count", len(runs) if len(runs) < 100 else None)
+            if type(total_count) is not int or total_count != len(runs):
+                return False
+            matching = [run for run in runs if run.get("name") == name and run.get("head_sha") == sha
+                        and run.get("event") in events and run.get("conclusion") != "skipped"]
+            if not matching:
+                return False
+            latest = max(matching, key=lambda run: (run.get("id", 0), run.get("run_attempt", 0)))
+            if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+                return False
+        return True
 
     def sweep(self) -> int:
         active = 0
