@@ -361,3 +361,28 @@ def test_deployed_descendant_requires_complete_comparison_unchanged_scope_and_ow
         comparison.update(base)
         service._checks = lambda *_: False
         assert not service._live_revision('Jonathan-Harris1975/AIMS', pipeline, sha, paths)
+
+
+def test_operation_evidence_recovers_exact_immutable_claim_without_replay_or_storage_changes():
+    service, storage, github = setup()
+    for pipeline in ('website', 'content'):
+        run_id = f'run-evidence-{pipeline}'
+        audit_key = f'audits/{pipeline}/2026-12/session/{pipeline}-audit.json'
+        service.register(pipeline, run_id, {'sourceAuditKey': audit_key}, [task()])
+        original = dict(storage.objects)
+        event_count = len(github.events)
+        evidence = service.operation_evidence(pipeline, run_id, audit_key)
+        assert evidence['remediationStatusUrl'] == f'/remediation/{pipeline}/{run_id}'
+        assert evidence['receiptRecoveredFrom'] == 'durable_remediation_state'
+        assert not service.operation_evidence(pipeline, run_id, audit_key + '.different')
+        assert not service.operation_evidence(pipeline, run_id + '-different', audit_key)
+        assert not service.operation_evidence('unrelated', run_id, audit_key)
+        assert not service.operation_evidence(pipeline, run_id, None)
+        assert len(github.events) == event_count
+        assert storage.objects == original
+        key = evidence['remediationStateKey']
+        state = service.read(key)
+        service.write(key, {**state, 'runId': 'other'})
+        assert not service.operation_evidence(pipeline, run_id, audit_key)
+        service.write(key, {**state, 'repository': 'another-owner/another-repo'})
+        assert not service.operation_evidence(pipeline, run_id, audit_key)

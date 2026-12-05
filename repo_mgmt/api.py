@@ -802,6 +802,14 @@ def _claim_live_operation(
                 **details, "dryRun": False, "terminalResult": terminal["terminalResult"],
                 "reportKey": terminal["reportKey"],
             }, headers={"X-Run-Id": saved_run_id})
+        try:
+            evidence = AuditRemediation(cfg, r2).operation_evidence(pipeline_id, saved_run_id, audit_json_key)
+        except R2Error:
+            evidence = None
+        if evidence is not None:
+            return None, JSONResponse(status_code=202, content={
+                **details, **evidence, "dryRun": False, "terminalResult": "awaiting_remediation",
+            }, headers={"X-Run-Id": saved_run_id})
         raise AdmissionError(409, "operation requires reconciliation; execution will not be replayed",
                              {**details, "state": "UNKNOWN"})
     except AdmissionError:
@@ -1669,6 +1677,16 @@ async def live_operation_status(
                 return JSONResponse(status_code=200, content={
                     **details, "state": terminal["terminalResult"].upper(),
                     "recordedAt": terminal.get("recordedAt"), "reportKey": terminal.get("reportKey"),
+                })
+            try:
+                evidence = AuditRemediation(cfg, r2).operation_evidence(
+                    claim.get("pipeline"), claim.get("runId"), claim.get("auditJsonKey"),
+                )
+            except R2Error:
+                evidence = None
+            if evidence is not None:
+                return JSONResponse(status_code=200, content={
+                    **details, **evidence, "state": "AWAITING_REMEDIATION",
                 })
             return JSONResponse(status_code=202, content={
                 **details, "reason": "terminal result unconfirmed; repository mutation will not be replayed",

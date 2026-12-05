@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import httpx
 
-from repo_mgmt.github_pr import parse_github_repo
+from repo_mgmt.github_pr import GitHubPullRequestError, parse_github_repo
 
 _LOCKS = {pipeline: threading.RLock() for pipeline in ("website", "content")}
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -92,6 +92,26 @@ class AuditRemediation:
             return self.r2.put_object_if_absent(self.cfg.r2_bucket_audits, key, body)
         self.r2.put_object(self.cfg.r2_bucket_audits, key, body, content_type="application/json")
         return True
+
+    def operation_evidence(self, pipeline: str | None, run_id: str | None, audit_key: str | None) -> dict[str, Any] | None:
+        """Recover proof of an admitted audit without dispatching or changing storage."""
+        if (not isinstance(pipeline, str) or pipeline not in _REQUIRED
+                or not isinstance(run_id, str) or not isinstance(audit_key, str) or not audit_key):
+            return None
+        try:
+            state_key = f"{prefix(self.cfg, pipeline, run_id)}/state.json"
+            state = self.read(state_key)
+            repository = "/".join(parse_github_repo(self.cfg.repo_url_for(pipeline)))
+        except (GitHubPullRequestError, KeyError, OSError, ValueError):
+            return None
+        if (state.get("schemaVersion") != "audit-remediation-run/v1"
+                or state.get("pipeline") != pipeline or state.get("runId") != run_id
+                or state.get("auditJsonKey") != audit_key or state.get("repository") != repository
+                or not re.fullmatch(r"[0-9a-f]{64}", str(state.get("auditDigest") or ""))
+                or state.get("status") not in {"pending", "running", "attention_required", "completed"}):
+            return None
+        return {"remediationStatusUrl": f"/remediation/{pipeline}/{run_id}",
+                "remediationStateKey": state_key, "receiptRecoveredFrom": "durable_remediation_state"}
 
     def status(self, pipeline: str, run_id: str) -> dict[str, Any]:
         """Read status, repairing only the known pre-v2 deferred-guidance mapping."""
