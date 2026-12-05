@@ -302,6 +302,26 @@ def test_checks_recover_exact_workflow_evidence_after_unrelated_fanout():
     assert len(calls) == 1
 
 
+def test_checks_require_explicit_integer_count_when_exact_workflow_page_is_full():
+    service, _, _ = setup()
+    sha = 'c' * 40
+    run = {'name': 'Website deployed integration', 'event': 'workflow_run', 'head_sha': sha,
+           'status': 'completed', 'conclusion': 'success'}
+    runs = [{**run, 'id': i + 1} for i in range(100)]
+    for response, expected in (
+        ({'total_count': 100, 'workflow_runs': runs}, True),
+        ({'workflow_runs': runs}, False),
+        ({'total_count': 101, 'workflow_runs': runs}, False),
+        ({'total_count': 100.0, 'workflow_runs': runs}, False),
+        ({'total_count': '100', 'workflow_runs': runs}, False),
+        ({'total_count': None, 'workflow_runs': runs}, False),
+        ({'total_count': 101, 'workflow_runs': [*runs, {**run, 'id': 101}]}, False),
+        ({'workflow_runs': runs[:-1]}, True),
+    ):
+        service.github = lambda *_: response
+        assert service._checks('Jonathan-Harris1975/jonathan-harris-website', sha, {'Website deployed integration'}) is expected
+
+
 def test_checks_reject_wrong_sha_truncated_evidence_and_newer_failure():
     service, _, _ = setup()
     sha = 'c' * 40

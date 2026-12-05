@@ -429,8 +429,11 @@ class AuditRemediation:
             events = _DEPLOYMENT_EVENTS if name in _DEPLOYMENT.values() else _CHECK_EVENTS
             response = self.github("GET", f"/repos/{repository}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100")
             runs = response.get("workflow_runs") if isinstance(response, dict) else None
-            if (not isinstance(runs, list)
-                    or response.get("total_count", len(runs)) != len(runs)):
+            if not isinstance(runs, list) or len(runs) > 100:
+                return False
+            # A full page is ambiguous unless GitHub confirms the included count.
+            total_count = response.get("total_count", len(runs) if len(runs) < 100 else None)
+            if type(total_count) is not int or total_count != len(runs):
                 return False
             matching = [run for run in runs if run.get("name") == name and run.get("head_sha") == sha
                         and run.get("event") in events and run.get("conclusion") != "skipped"]
