@@ -405,6 +405,9 @@ class AuditRemediation:
         if not isinstance(base, dict) or base.get("sha") != sha or type(ahead) is not int or ahead < 1:
             return None
         files = comparison.get("files")
+        # The Compare API returns at most 300 files per response and provides no
+        # total_count equivalent to confirm completeness, so treat 300 as a
+        # fail-closed truncation guardrail rather than a complete diff.
         if not isinstance(files, list) or len(files) >= 300:
             return None
         for row in files:
@@ -426,7 +429,7 @@ class AuditRemediation:
             events = _DEPLOYMENT_EVENTS if name in _DEPLOYMENT.values() else _CHECK_EVENTS
             response = self.github("GET", f"/repos/{repository}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100")
             runs = response.get("workflow_runs") if isinstance(response, dict) else None
-            if (not isinstance(runs, list) or len(runs) >= 100
+            if (not isinstance(runs, list)
                     or response.get("total_count", len(runs)) != len(runs)):
                 return False
             matching = [run for run in runs if run.get("name") == name and run.get("head_sha") == sha
