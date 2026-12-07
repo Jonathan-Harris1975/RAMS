@@ -6,12 +6,10 @@ on:
     - cron: "0 14 * * 6"
     - cron: "0 18 1 * *"
     - cron: "0 17 1 * *"
-    - cron: "30 8 * * 0"
-    - cron: "30 7 * * 0"
   workflow_dispatch:
     inputs:
       phase:
-        description: "Phase to dispatch"
+        description: "Phase to dispatch (Repository Council is manual only)"
         required: true
         default: ci
         type: choice
@@ -60,8 +58,6 @@ jobs:
                 phase="ci"; workflow="ci.yml" ;;
               "0 17 1 * *:+0100"|"0 18 1 * *:+0000")
                 phase="dast"; workflow="dast.yml" ;;
-              "30 7 * * 0:+0100"|"30 8 * * 0:+0000")
-                phase="council"; workflow="council.yml" ;;
             esac
           fi
           if [ -z "$phase" ]; then
@@ -98,5 +94,5 @@ jobs:
         run: |
           echo "CI: Sat 15:00–Sat 17:30"
           echo "DAST: monthly on the 1st at 18:00 Europe/London"
-          echo "Council: Sun 08:30–Sun 11:00"
+          echo "Repository Council: on demand (Run workflow → phase=council)"
           echo "Weekend operating envelope: Friday 20:00 to Monday 04:00 Europe/London"
