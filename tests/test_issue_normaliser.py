@@ -502,3 +502,52 @@ def test_content_future_guidance_is_retained_without_becoming_a_blocked_code_tas
     assert issues[0]["status"] == "future_guidance"
     assert issues[0]["allowedFixClass"] == ""
     assert issues[0]["sourceFindingIds"] == ["OB-001"]
+
+
+def test_mapped_website_header_targets_source_and_checks_regenerated_output(settings, tmp_path):
+    repo = tmp_path / "website"
+    for name in ("index.html", "assets/js/site-ui.min.js", "assets/partials/header.html"):
+        source = repo / name
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("// test fixture", encoding="utf-8")
+    settings.rms_website_repo_path = str(repo)
+    common = {
+        "confidence": "Confirmed", "classification": "code_fix", "fixClass": "html_fix",
+        "affectedPaths": ["index.html"],
+        "acceptanceCriterion": "Hamburger navigation returns PASS for '/' at 320px.",
+        "verificationMethod": "Confirm execution.json and mandatory-mobile-scorecard.json show PASS.",
+    }
+    rows = [
+        {**common, "findingId": "U-001", "title": "Hamburger navigation failed",
+         "rootCause": "Hamburger navigation failed during rendered mobile execution on homepage.",
+         "sourceFindingIds": ["MUX-001"], "exactRemediation": "Repair the hamburger on index.html."},
+        {**common, "findingId": "U-002", "title": "Missing accessible name on shared header",
+         "rootCause": "The shared site header is missing aria-label on the hamburger.",
+         "sourceFindingIds": ["MUX-002"], "exactRemediation": "Add the accessible name to the hamburger."},
+        {**common, "findingId": "U-003", "title": "Shared mobile navigation mismatch",
+         "sourceFindingIds": ["MUX-003"], "exactRemediation": "Investigate and repair mobile navigation."},
+        {**common, "findingId": "U-004", "title": "Canonical correction",
+         "rootCause": "The canonical metadata targets the wrong URL.",
+         "sourceFindingIds": ["SEO-004"], "exactRemediation": "Correct the canonical tag.",
+         "acceptanceCriterion": "Homepage canonical targets the expected URL."},
+        {**common, "findingId": "U-005", "title": "Overflow in rendered mobile navigation",
+         "rootCause": "Rendered mobile execution confirms CSS overflow in the shared header.",
+         "sourceFindingIds": ["MUX-005"], "exactRemediation": "Adjust the relevant styles."},
+        {**common, "findingId": "U-006", "title": "Hamburger click failure",
+         "affectedPaths": ["index.html", "assets/partials/header.html"],
+         "sourceFindingIds": ["MUX-006"], "exactRemediation": "Repair the hamburger."},
+    ]
+    runtime, markup, ambiguous, metadata, styles, mixed = normalise(
+        {"council": {"masterIssueLedger": rows}}, "website", "2026-12-08", settings
+    )
+    assert runtime["affectedPaths"] == ["assets/js/site-ui.min.js"]
+    assert runtime["classification"] == "code_fix"
+    assert runtime["sourceFindingIds"] == ["MUX-001"]
+    assert "after the normal production build" in runtime["verificationMethod"]
+    assert "mandatory-mobile-scorecard.json" in runtime["verificationMethod"]
+    assert any("index.html" in line for line in runtime["evidence"])
+    assert markup["affectedPaths"] == ["assets/partials/header.html"]
+    assert markup["classification"] == "code_fix"
+    assert all(row["classification"] == "manual_review" for row in (ambiguous, styles, mixed))
+    assert metadata["affectedPaths"] == ["index.html"]
+    assert metadata["classification"] == "code_fix"

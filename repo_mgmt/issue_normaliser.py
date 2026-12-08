@@ -651,6 +651,67 @@ def _extract_website_findings(audit: dict[str, Any], cfg: "Settings") -> list[di
     return mapped
 
 
+_SHARED_HEADER_RE = re.compile(
+    r"\b(?:hamburger(?:Navigation)?|jh-header|jh-hamburger|jh-mobile-nav|mobile[- ](?:nav(?:igation)?|menu)|"
+    r"shared (?:site )?header|hero[- ]aware header|site-primary-nav)\b", re.I,
+)
+_HEADER_RUNTIME_RE = re.compile(
+    r"\b(?:rendered (?:mobile|browser) execution|event (?:listeners?|handlers?)|click(?:s|ed|ing)?|"
+    r"open(?:s|ing)? and clos(?:e|es|ing)|scroll(?:s|ing)?|escape key|double toggl\w*|"
+    r"button (?:clon\w*|binding)|interaction(?:s)? fail\w*)\b", re.I,
+)
+_HEADER_MARKUP_RE = re.compile(
+    r"\b(?:header markup|navigation markup|accessible name|missing aria-label|missing aria-controls|"
+    r"duplicate (?:navigation )?id|landmark (?:label|markup)|incorrect aria-label)\b", re.I,
+)
+_HEADER_STYLE_RE = re.compile(r"\b(?:css|overflow|spacing|contrast|font|alignment)\b", re.I)
+_HEADER_JS = "assets/js/site-ui.min.js"
+_HEADER_PARTIAL = "assets/partials/header.html"
+_POST_BUILD_BROWSER_CHECK = (
+    "Run the browser regression against the homepage/route after the normal production build "
+    "regenerates shared partials, at the original failing viewport; rerun the corresponding rendered Mobile UX check."
+)
+
+
+def _shell_evidence_text(finding: dict[str, Any], keys: tuple[str, ...]) -> str:
+    pieces: list[str] = []
+    for key in keys:
+        value = finding.get(key)
+        if isinstance(value, str):
+            pieces.append(value)
+        elif isinstance(value, list):
+            pieces.extend(item for item in value[:20] if isinstance(item, str))
+    return " ".join(pieces)
+
+
+def website_rendered_header_scope(finding: dict[str, Any]) -> tuple[bool, str]:
+    """Detect generated header targets; resolve only unambiguous source evidence.
+
+    Routes and rendered page filenames are evidence scope, not edit ownership.
+    Do not use a proposed fix or arbitrary CSS symptom as proof of source.
+    """
+    paths = _website_exact_repo_paths({"affectedPaths": finding.get("affectedPaths", [])})
+    if not any(path.endswith(".html") and not path.startswith("assets/") for path in paths):
+        return False, ""
+    observed = _shell_evidence_text(finding, (
+        "title", "rootCause", "description", "defectDescription", "check", "issueType",
+        "category", "evidence", "selectorComponentCodeAnchor", "currentEvidenceSnippet",
+    ))
+    proposed = _shell_evidence_text(finding, (
+        "exactRemediation", "requiredOutcome", "acceptanceCriterion", "acceptanceCriteria",
+    ))
+    if not _SHARED_HEADER_RE.search(observed + " " + proposed):
+        return False, ""
+    # Never widen mixed page, policy, CSS and component edits in one task.
+    if len(paths) != 1 or not _SHARED_HEADER_RE.search(observed):
+        return True, ""
+    runtime = bool(_HEADER_RUNTIME_RE.search(observed))
+    markup = bool(_HEADER_MARKUP_RE.search(observed))
+    if runtime == markup or _HEADER_STYLE_RE.search(observed):
+        return True, ""
+    return True, _HEADER_JS if runtime else _HEADER_PARTIAL
+
+
 def _map_website_candidate(candidate: dict[str, Any]) -> dict[str, Any] | None:
     """Map a council issue/action into a fail-closed RAMS website finding."""
     issue_id = _first_text(candidate, "findingId", "issueId", "actionId", "id") or "website"
@@ -699,6 +760,23 @@ def _map_website_candidate(candidate: dict[str, Any]) -> dict[str, Any] | None:
         classification = explicit_classification
     else:
         classification = "manual_review"
+    verification = _first_text(candidate, "verificationMethod")
+    is_generated_header, source_path = website_rendered_header_scope(candidate)
+    if is_generated_header and classification == "code_fix":
+        evidence.append("Rendered header evidence path(s): " + ", ".join(affected))
+        evidence.append("Original audit recommendation: " + remediation)
+        if source_path:
+            affected = [source_path]
+            fix_class = "template_fix"
+            evidence.append(f"Governed shared-header source: {source_path}; do not edit generated page markup.")
+            remediation = (
+                f"Correct the observed shared-header defect in {source_path}; "
+                "the production build replaces the rendered page header."
+            )
+            verification = _join_sentences(verification, _POST_BUILD_BROWSER_CHECK)
+        else:
+            classification = "manual_review"
+            evidence.append("Generated shared-header target has ambiguous source ownership; no autonomous repair scope.")
     return {
         "title": title or f"Unified website finding {issue_id}",
         "description": description or remediation or title,
@@ -714,7 +792,7 @@ def _map_website_candidate(candidate: dict[str, Any]) -> dict[str, Any] | None:
         "sourceIssueId": issue_id,
         "sourceFindingIds": source_ids,
         "acceptanceCriterion": _first_text(candidate, "acceptanceCriterion"),
-        "verificationMethod": _first_text(candidate, "verificationMethod"),
+        "verificationMethod": verification,
     }
 
 
