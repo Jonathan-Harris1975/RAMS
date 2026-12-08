@@ -406,3 +406,46 @@ def test_operation_evidence_recovers_exact_immutable_claim_without_replay_or_sto
         assert not service.operation_evidence(pipeline, run_id, audit_key)
         service.write(key, {**state, 'repository': 'another-owner/another-repo'})
         assert not service.operation_evidence(pipeline, run_id, audit_key)
+
+
+def website_generated_header_task():
+    return {**task(), "title": "Hamburger navigation failed at 320px",
+            "affectedPaths": ["index.html"], "sourceFindingIds": ["MUX-001"],
+            "requiredOutcome": "Fix the mobile navigation click handler",
+            "verificationMethod": "Run the exact viewport check after the production build"}
+
+
+def test_register_refuses_generated_header_without_writing_a_plan_or_dispatching():
+    service, storage, github = setup()
+    result = service.register("website", "generated-header", audit(), [website_generated_header_task()])
+    assert result["status"] == "attention_required"
+    assert "generated shared-header" in result["manualReview"][0]["remediationBlocker"]
+    assert not result["batches"]
+    assert not github.events
+    assert not any("/groups/" in key for _, key in storage.objects)
+
+
+def test_recovery_does_not_dispatch_already_registered_unsafe_batch():
+    service, storage, github = setup()
+    run = "website-legacy"
+    old = {"id": "a" * 64, "status": "pending",
+           "branch": "fix/rams-audit-" + "a" * 24, "tasks": [website_generated_header_task()]}
+    service.write(f"qa-suite/reports/remediation/website/{run}/state.json", {
+        "status": "pending", "pipeline": "website", "runId": run, "manualReview": [],
+        "batches": [old], "repository": "Jonathan-Harris1975/jonathan-harris-website",
+    })
+    result = service.reconcile("website", run)
+    assert result["status"] == "attention_required"
+    assert result["manualReview"][0]["previousBatchId"] == old["id"]
+    assert not github.events
+    assert not any("/groups/" in key for _, key in storage.objects)
+
+
+def test_register_keeps_canonical_header_source_and_normal_page_content_eligible():
+    service, _, github = setup()
+    canonical = {**website_generated_header_task(), "affectedPaths": ["assets/js/site-ui.min.js"]}
+    page = {**task(2), "affectedPaths": ["index.html"], "title": "Canonical URL is wrong"}
+    result = service.register("website", "correct-source", audit(), [canonical, page])
+    assert not result["manualReview"]
+    assert len(result["batches"][0]["tasks"]) == 2
+    assert len(github.events) == 1

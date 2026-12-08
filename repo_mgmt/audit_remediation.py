@@ -16,6 +16,7 @@ from urllib.parse import quote
 import httpx
 
 from repo_mgmt.github_pr import GitHubPullRequestError, parse_github_repo
+from repo_mgmt.issue_normaliser import website_rendered_header_scope
 
 _LOCKS = {pipeline: threading.RLock() for pipeline in ("website", "content")}
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -168,7 +169,9 @@ class AuditRemediation:
                 row = dict(task)
                 if row.get("status") == "routing_required" and row.get("proposedClassification") == "code_fix":
                     paths = row.get("affectedPaths") or []
-                    if (paths and row.get("sourceFindingIds") and row.get("requiredOutcome")
+                    if pipeline == "website" and website_rendered_header_scope(row)[0]:
+                        blocked.append({**row, "remediationBlocker": "generated shared-header page is not a repair source"})
+                    elif (paths and row.get("sourceFindingIds") and row.get("requiredOutcome")
                             and row.get("acceptanceCriterion") and row.get("verificationMethod")
                             and all(isinstance(p, str) and not protected(p) for p in paths)):
                         eligible.append(row)
@@ -221,7 +224,10 @@ class AuditRemediation:
                 break  # one active audit writer per repository, one batch at a time
             if all(b["status"] == "verified" for b in state["batches"]):
                 state["status"] = "attention_required" if state["manualReview"] else "completed"
-                state["completionBasis"] = "exact-head tests, scoped regression tests, native merge and production verification"
+                state["completionBasis"] = (
+                    None if state["manualReview"]
+                    else "exact-head tests, scoped regression tests, native merge and production verification"
+                )
             state["updatedAt"] = time.time()
             self.write(f"{root}/state.json", state)
             self._publish_progress(state, root)
@@ -230,6 +236,16 @@ class AuditRemediation:
     def _batch(self, state: dict[str, Any], batch: dict[str, Any], root: str) -> None:
         repository, pipeline = state["repository"], state["pipeline"]
         if batch["status"] == "pending":
+            if pipeline == "website" and any(website_rendered_header_scope(row)[0] for row in batch["tasks"]):
+                # Pre-existing registrations may predate source ownership checks.
+                # Preserve the original task records; do not replace an immutable plan,
+                # alter a provider lease, or silently enlarge a persisted batch scope.
+                state["manualReview"].extend({
+                    **row, "previousBatchId": batch["id"],
+                    "remediationBlocker": "persisted batch contains a generated shared-header target; replan against source",
+                } for row in batch["tasks"])
+                state["batches"].remove(batch)
+                return
             base = self.github("GET", f"/repos/{repository}/commits/{quote(self.cfg.repo_branch_for(pipeline), safe='')}")
             sha = base.get("sha", "")
             if not _SHA.fullmatch(sha):
@@ -245,6 +261,10 @@ class AuditRemediation:
                     "stateKey": f"{root}/state.json", "planKey": plan_key}
             if not self.write(plan_key, plan, create=True):
                 plan = self.read(plan_key)
+                if pipeline == "website" and any(website_rendered_header_scope(row)[0] for row in plan["tasks"]):
+                    state["status"] = "attention_required"
+                    batch["blocker"] = "immutable plan targets a generated shared header; replan against source"
+                    return
             batch.update({"planKey": plan_key, "sourceSha": plan["sourceSha"], "regressionTestPath": plan["regressionTestPath"],
                           "status": "dispatch_pending", "dispatchRequestedAt": time.time()})
             # Persist before an external event. Duplicate repository events are
@@ -283,6 +303,10 @@ class AuditRemediation:
         if receipt:
             batch["status"] = "repairing"
         elif time.time() - batch["dispatchRequestedAt"] > 300:
+            if pipeline == "website" and any(website_rendered_header_scope(row)[0] for row in plan["tasks"]):
+                state["status"] = "attention_required"
+                batch["blocker"] = "immutable plan targets a generated shared header; replan against source"
+                return
             attempts = batch.get("eventAttempts", 1)
             if attempts >= 5:
                 state["status"], batch["blocker"] = "attention_required", "target workflow did not acknowledge five bounded dispatch events"
