@@ -551,3 +551,33 @@ def test_mapped_website_header_targets_source_and_checks_regenerated_output(sett
     assert all(row["classification"] == "manual_review" for row in (ambiguous, styles, mixed))
     assert metadata["affectedPaths"] == ["index.html"]
     assert metadata["classification"] == "code_fix"
+
+
+def test_unified_shared_header_preserves_original_protected_content_ownership(settings, tmp_path):
+    repo = tmp_path / "website"
+    protected = repo / "blog" / "posts" / "example.html"
+    protected.parent.mkdir(parents=True)
+    protected.write_text("<html></html>", encoding="utf-8")
+    shared = repo / "assets" / "js" / "site-ui.min.js"
+    shared.parent.mkdir(parents=True)
+    shared.write_text("// Shared browser code", encoding="utf-8")
+    settings.rms_website_repo_path = str(repo)
+    finding = {
+        "findingId": "U-007",
+        "title": "Hamburger navigation fails",
+        "rootCause": "Hamburger interaction failed during rendered mobile execution.",
+        "severity": "P0",
+        "confidence": "Confirmed",
+        "classification": "code_fix",
+        "fixClass": "template_fix",
+        "affectedPaths": ["blog/posts/example.html"],
+        "exactRemediation": "Repair the observed navigation toggle.",
+        "sourceFindingIds": ["MUX-007"],
+        "acceptanceCriterion": "Menu interaction passes at 320px.",
+        "verificationMethod": "Repeat the rendered Mobile UX check.",
+    }
+    [issue] = normalise({"council": {"masterIssueLedger": [finding]}}, "website", "2026-12-08", settings)
+    assert issue["classification"] == "manual_review"
+    assert issue["affectedPaths"] == ["blog/posts/example.html"]
+    assert not issue["allowedFixClass"]
+    assert any("AIMS/R2-owned" in evidence for evidence in issue["evidence"])

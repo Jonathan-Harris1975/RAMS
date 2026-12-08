@@ -702,6 +702,9 @@ def website_rendered_header_scope(finding: dict[str, Any]) -> tuple[bool, str]:
     ))
     if not _SHARED_HEADER_RE.search(observed + " " + proposed):
         return False, ""
+    # Preserve the original ownership boundary before resolving shared source.
+    if any(is_protected(path, _WEBSITE_PROTECTED) or _is_r2_hosted_podcast_episode_path(path) for path in paths):
+        return True, ""
     # Never widen mixed page, policy, CSS and component edits in one task.
     if len(paths) != 1 or not _SHARED_HEADER_RE.search(observed):
         return True, ""
