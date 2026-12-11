@@ -20,6 +20,57 @@ import pr_blocker_recovery as m
 
 
 class Recovery(unittest.TestCase):
+    def test_old_same_head_handoffs_require_proven_rejection(self):
+        marker = "<!-- kilo-auto-repair:" + "a" * 40 + ":review -->"
+        rejected = {
+            "user": {"login": "github-actions[bot]"},
+            "body": marker + r"\n" + "dispatch-state: rejected-http-429",
+            "created_at": "2020-01-01T00:30:00Z",
+        }
+        for state, created_at in (
+            ("pending", "2020-01-01T00:00:00Z"),
+            ("accepted", "2020-01-01T00:00:00Z"),
+            ("accepted", None),
+            ("accepted", "not-a-timestamp"),
+            ("accepted-ack-failed", "2020-01-01T00:00:00Z"),
+            ("uncertain-http-503", "2020-01-01T00:00:00Z"),
+            ("rejected-http-408", "2020-01-01T00:00:00Z"),
+            ("rejected-http-409", "2020-01-01T00:00:00Z"),
+            ("unknown\nNot equivalent to dispatch-state: rejected-http-429", "2020-01-01T00:00:00Z"),
+        ):
+            for legacy_separator in ("\n", r"\n"):
+                with self.subTest(state=state, created_at=created_at, separator=legacy_separator):
+                    comment = {
+                        "user": {"login": "github-actions[bot]"},
+                        "body": marker + legacy_separator + "dispatch-state: " + state,
+                        "created_at": created_at,
+                    }
+                    with (
+                        patch.object(m.router, "all_pages", return_value=[rejected, comment]),
+                        patch.object(m.router, "api") as api,
+                        patch.object(m.router.urllib.request, "urlopen") as trigger,
+                        patch("builtins.print") as log,
+                    ):
+                        self.assertEqual(m.router.dispatch(self.pr, "review", ["finding"]), "already-requested")
+                    api.assert_not_called()
+                    trigger.assert_not_called()
+                    self.assertIn("confirm its outcome with Kilo", str(log.call_args))
+
+    def test_two_recorded_rejections_exhaust_dispatch_budget(self):
+        marker = "<!-- kilo-auto-repair:" + "a" * 40 + ":review -->"
+        rejected = {
+            "user": {"login": "github-actions[bot]"},
+            "body": marker + r"\n" + "dispatch-state: rejected-http-429",
+        }
+        with (
+            patch.object(m.router, "all_pages", return_value=[rejected, rejected.copy()]),
+            patch.object(m.router, "api") as api,
+            patch.object(m.router.urllib.request, "urlopen") as trigger,
+        ):
+            self.assertEqual(m.router.dispatch(self.pr, "review", ["finding"]), "attempt-limit")
+        api.assert_not_called()
+        trigger.assert_not_called()
+
     def setUp(self):
         self.pr = {
             "number": 7,
