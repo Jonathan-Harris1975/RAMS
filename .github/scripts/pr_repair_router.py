@@ -331,6 +331,15 @@ def active_implementation(pr: dict) -> int | None:
     return None
 
 
+def explicit_rejection_status(body: str, marker: str) -> bool:
+    lines = body.replace(r"\n", "\n").splitlines()
+    if len(lines) < 2 or lines[0] != marker:
+        return False
+    match = re.fullmatch(r"dispatch-state: rejected-http-(4[0-9]{2})", lines[1])
+    # A request timeout or conflict can be ambiguous about prior acceptance.
+    return bool(match and int(match.group(1)) not in (408, 409))
+
+
 def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
     number, sha = pr["number"], pr["head"]["sha"]
     marker = f"<!-- kilo-auto-repair:{sha}:{kind} -->"
@@ -338,22 +347,24 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
     markers = [c for c in comments if c.get("user", {}).get("login") == "github-actions[bot]" and
                "<!-- kilo-auto-repair:" in (c.get("body") or "")]
     matching_markers = [c for c in markers if marker in c["body"]]
-    if matching_markers and any("dispatch-state: rejected-http-" not in c["body"] for c in matching_markers):
-        # A webhook receipt is not evidence of an implemented repair.
+    if matching_markers and not all(
+        explicit_rejection_status(c["body"], marker) for c in matching_markers
+    ):
+        # A timeout, missing acknowledgment, or accepted webhook may still own
+        # this exact head. Age is diagnostic, never proof that replay is safe.
         from datetime import datetime, timezone
         latest = max(str(c.get("created_at") or "") for c in matching_markers)
         try:
             age = (datetime.now(timezone.utc) - datetime.fromisoformat(
                 latest.replace("Z", "+00:00"))).total_seconds()
         except (ValueError, TypeError):
-            age = 0
-        if age < 6 * 3600 or active_implementation(pr) is not None:
-            print(f"PR #{number} has a recent handoff or verified implementation; skipping.")
-            return 'already-requested'
-        print(f"::warning::PR #{number} Kilo handoff has no verified implementation after six hours.")
-        if len(matching_markers) >= 2:
-            print(f"::error::PR #{number} exhausted Kilo implementation recovery; human escalation required.")
-            return 'attempt-limit'
+            age = None
+        if age is None or age >= 6 * 3600:
+            print(f"::warning::PR #{number} has a stale or unverified Kilo handoff; "
+                  "confirm its outcome with Kilo before retrying.")
+        else:
+            print(f"PR #{number} already has a handoff for this exact head; skipping.")
+        return "already-requested"
     if matching_markers:
         print(f"PR #{number} has an explicit rejected handoff; a bounded retry is eligible.")
     if sum(f":{kind} -->" in c["body"] for c in markers) >= 2:
@@ -499,7 +510,7 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
                 raise RuntimeError(f"Kilo trigger returned HTTP {response.status}")
     except urllib.error.HTTPError as exc:
         durable_rejection_recorded = orchestrator is None
-        if 400 <= exc.code < 500 and orchestrator is not None:
+        if 400 <= exc.code < 500 and exc.code not in (408, 409) and orchestrator is not None:
             # An explicit provider rejection cannot have created a repair task.
             # Record the rejected handoff before releasing this exact-owner lease.
             # Uncertain or failed receipts retain the lease and suppress retries.
@@ -513,7 +524,7 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
                     print("::warning::D1 repair lease could not be released after explicit rejection.")
             except Exception:
                 print("::warning::Durable rejection receipt failed; lease retained for reconciliation.")
-        if 400 <= exc.code < 500 and durable_rejection_recorded:
+        if 400 <= exc.code < 500 and exc.code not in (408, 409) and durable_rejection_recorded:
             try:
                 api("PATCH", f"/repos/{REPO}/issues/comments/{reservation_id}", {"body":
                     f"{marker}\ndispatch-state: rejected-http-{exc.code}\n"
@@ -521,7 +532,7 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
                     "one bounded retry remains available after correcting or clearing the rejection."})
             except Exception:
                 print("::warning::Kilo rejected the repair handoff, but its reservation could not be marked retryable; automatic retry remains suppressed.")
-        if 400 <= exc.code < 500 and not durable_rejection_recorded:
+        if 400 <= exc.code < 500 and exc.code not in (408, 409) and not durable_rejection_recorded:
             print("::warning::Rejection could not be durably reconciled; pending marker retained.")
         raise RuntimeError(f"Kilo trigger returned HTTP {exc.code}") from None
     except urllib.error.URLError:
