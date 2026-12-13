@@ -201,24 +201,70 @@ def requirements_update(before, after):
     return True
 
 
-def requirements_match_lock(source_texts, lock_text):
-    """Require every supported direct pin in the resulting sources to match the lock."""
-    sources = {}
-    for text in source_texts:
-        pins, _ = requirements(text)
-        for name, value in pins.items():
-            if name in sources and sources[name] != value:
-                return False
-            sources[name] = value
-    lock, _ = requirements(lock_text)
-    def extra_set(value):
-        return {re.sub(r"[-_.]+", "-", item.lower()) for item in value.strip("[]").split(",") if item}
+def resolved_requirements(path, read, allowed, stack=()):
+    """Resolve only reviewed local includes/constraints from an immutable tree.
 
-    return bool(sources) and all(
-        name in lock and lock[name][1] == version
-        and extra_set(extras) <= extra_set(lock[name][0])
-        for name, (extras, version, _hashes) in sources.items()
-    )
+    Constraints restrict selected packages but do not declare new direct inputs.
+    Duplicate/conflicting pins and cycles are ambiguous and fail closed.
+    """
+    if path not in allowed or path in stack or len(stack) >= 12:
+        raise ValueError("unsupported or cyclic requirement include")
+    pins, directives = requirements(read(path))
+    constraints, sources = {}, {path}
+    for directive in directives:
+        kind, target = directive.split()
+        included, limits, dependencies = resolved_requirements(target, read, allowed, (*stack, path))
+        sources.update(dependencies)
+        destination = pins if kind == "-r" else constraints
+        for name, pin in included.items():
+            if name in destination:
+                raise ValueError("duplicate requirement across includes")
+            destination[name] = pin
+        for name, pin in limits.items():
+            if name in constraints and constraints[name] != pin:
+                raise ValueError("conflicting requirement constraints")
+            constraints[name] = pin
+    for name in pins.keys() & constraints.keys():
+        if pins[name][1] != constraints[name][1]:
+            raise ValueError("direct requirement conflicts with constraint")
+    return pins, constraints, sources
+
+
+def lock_consistent_with_input(input_pins, lock_pins, *, preserve_extras=False):
+    """Check direct versions; RAMS' --no-strip-extras also preserves extras."""
+    def extras(value):
+        return {re.sub(r"[-_.]+", "-", item.lower())
+                for item in value.strip("[]").split(",") if item}
+    return all(name in lock_pins and lock_pins[name][1] == pin[1]
+               and (not preserve_extras or extras(pin[0]) <= extras(lock_pins[name][0]))
+               for name, pin in input_pins.items())
+
+
+def python_locks_consistent(name, changed, read, available):
+    pairs = PYTHON_INPUTS[name]
+    extra = PYTHON_EXTRA_LOCKS.get(name, set())
+    allowed = set(pairs) | set(pairs.values()) | extra
+    for source, lock in pairs.items():
+        if source not in available:
+            if source in changed or lock in changed:
+                return False
+            continue
+        pins, constraints, sources = resolved_requirements(source, read, allowed)
+        if not (changed & (sources | {lock})):
+            continue
+        if lock not in available or not pins:
+            return False
+        locked, lock_constraints, _ = resolved_requirements(lock, read, allowed)
+        if lock_constraints or not lock_consistent_with_input(
+                pins, locked, preserve_extras=name == "RAMS"):
+            return False
+        if any(key in locked and locked[key][1] != pin[1] for key, pin in constraints.items()):
+            return False
+    # Website audit requirements include the production input; they are a
+    # separate install profile, not a second generated production lock.
+    for path in extra & available:
+        resolved_requirements(path, read, allowed)
+    return True
 
 
 def tree(get, repo, sha):
@@ -286,13 +332,8 @@ def verified_routine_dependency_update(pr, paths, get, repo, default_branch):
             return False
         if not all(requirements_update(read(p, old), read(p, new)) for p in files):
             return False
-        for lock, inputs in lock_inputs.items():
-            if lock not in files:
-                continue
-            if lock not in old or lock not in new or any(p not in old or p not in new for p in inputs):
-                return False
-            if not requirements_match_lock([read(p, new) for p in inputs], read(lock, new)):
-                return False
+        if not python_locks_consistent(name, files, lambda p: read(p, new), set(new)):
+            return False
     else:
         a, z = (load_json(read("package.json", source)) for source in (old, new))
         if not manifest_update(a, z):

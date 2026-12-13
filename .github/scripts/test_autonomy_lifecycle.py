@@ -1101,6 +1101,119 @@ class RoutineDependencyAdmissionTests(unittest.TestCase):
                 evidence[f"/repos/{repo}/pulls/4"], paths, evidence.__getitem__, repo, "main"))
 
 
+class PythonInputLockConsistencyTests(unittest.TestCase):
+    def verify(self, repository, before, after, mutate=None):
+        import base64
+        import hashlib
+        from routine_dependency_admission import verified_routine_dependency_update
+        repo, base, head = "owner/" + repository, "a" * 40, "b" * 40
+        pr = {"number": 1, "state": "open", "user": {"login": "renovate[bot]"},
+              "labels": [{"name": "dependency:auto-eligible"}],
+              "head": {"sha": head, "ref": "renovate/requests", "repo": {"full_name": repo}},
+              "base": {"sha": base, "ref": "main"}}
+        paths = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+        prefix = "/repos/" + repo
+        responses = {f"{prefix}/compare/{base}...{head}": {
+            "merge_base_commit": {"sha": base},
+            "files": [{"filename": p, "status": "modified"} for p in paths]},
+            f"{prefix}/pulls/1": copy.deepcopy(pr), f"{prefix}/commits/main": {"sha": base}}
+        for revision, files in ((base, before), (head, after)):
+            responses[f"{prefix}/git/commits/{revision}"] = {"tree": {"sha": revision}}
+            entries = []
+            for path, value in files.items():
+                raw = value.encode()
+                blob = hashlib.sha256(raw).hexdigest()
+                entries.append({"path": path, "sha": blob, "type": "blob", "mode": "100644"})
+                responses[f"{prefix}/git/blobs/{blob}"] = {"encoding": "base64", "size": len(raw),
+                                                          "content": base64.b64encode(raw).decode()}
+            responses[f"{prefix}/git/trees/{revision}?recursive=1"] = {"tree": entries}
+        if mutate:
+            mutate(responses, prefix, base, head)
+        return verified_routine_dependency_update(pr, paths, responses.__getitem__, repo, "main")
+
+    def test_exact_recorded_mismatch_is_rejected_for_both_repositories(self):
+        for repo, lock in (("RAMS", "requirements-runtime.lock"),
+                           ("jonathan-harris-website", "requirements.txt")):
+            before = {"requirements.in": "requests==2.0.0\n",
+                      lock: "requests==2.0.0\nurllib3==2.0.0\n"}
+            invalid = {"requirements.in": "requests==2.1.0\n",
+                       lock: "requests==2.0.0\nurllib3==2.1.0\n"}
+            with self.subTest(repo=repo):
+                self.assertFalse(self.verify(repo, before, invalid))
+                self.assertFalse(self.verify(repo, before, {**before, "requirements.in": invalid["requirements.in"]}))
+                self.assertTrue(self.verify(repo, before, {**invalid, lock: "requests==2.1.0\nurllib3==2.1.0\n"}))
+                self.assertTrue(self.verify(repo, before, {**before, lock: invalid[lock]}))
+                self.assertFalse(self.verify(repo, before, {**before, lock: "requests==2.1.0\nurllib3==2.1.0\n"}))
+                self.assertFalse(self.verify(repo, before, {**before, lock: "urllib3==2.1.0\n"}))
+
+    def test_all_rams_pairs_and_included_runtime_inputs(self):
+        from routine_dependency_admission import PYTHON_INPUTS
+        for source, lock in PYTHON_INPUTS["RAMS"].items():
+            before = {source: "requests==2.0.0\n", lock: "requests==2.0.0\nurllib3==2.0.0\n"}
+            after = {source: "requests==2.1.0\n", lock: "requests==2.0.0\nurllib3==2.1.0\n"}
+            with self.subTest(source=source):
+                self.assertFalse(self.verify("RAMS", before, after))
+        before = {"requirements.in": "requests==2.0.0\n", "requirements-runtime.lock": "requests==2.0.0\n",
+                  "requirements-dev.in": "-r requirements.in\npytest==9.0.0\n",
+                  "requirements-dev.txt": "requests==2.0.0\npytest==9.0.0\n"}
+        after = {**before, "requirements.in": "requests==2.1.0\n", "requirements-runtime.lock": "requests==2.1.0\n"}
+        self.assertFalse(self.verify("RAMS", before, after))
+        self.assertTrue(self.verify("RAMS", before, {**after, "requirements-dev.txt": "requests==2.1.0\npytest==9.0.0\n"}))
+
+    def test_normalised_packages_extras_and_hash_continuations(self):
+        from routine_dependency_admission import requirements, lock_consistent_with_input
+        pins = requirements("Example_Package[fast_mode]==1.2.3\n")[0]
+        locked = requirements("example-package[fast-mode,other]==1.2.3 \\\n    --hash=sha256:" + "a" * 64 + "\n")[0]
+        self.assertTrue(lock_consistent_with_input(pins, locked, preserve_extras=True))
+        stripped = requirements("example-package==1.2.3\n")[0]
+        self.assertTrue(lock_consistent_with_input(pins, stripped))
+        self.assertFalse(lock_consistent_with_input(pins, stripped, preserve_extras=True))
+
+    def test_constraints_are_checked_without_installing_absent_packages(self):
+        from routine_dependency_admission import resolved_requirements
+        files = {"requirements-dev.in": "-r requirements.in\n-c requirements-build.in\n",
+                 "requirements.in": "requests==2.0.0\n", "requirements-build.in": "unused==1.0.0\n"}
+        pins, constraints, _ = resolved_requirements("requirements-dev.in", files.__getitem__, set(files))
+        self.assertEqual(set(pins), {"requests"})
+        self.assertEqual(set(constraints), {"unused"})
+        files["requirements-build.in"] = "requests==2.1.0\n"
+        with self.assertRaises(ValueError):
+            resolved_requirements("requirements-dev.in", files.__getitem__, set(files))
+
+    def test_website_audit_profile_uses_the_existing_production_include(self):
+        before = {"requirements.in": "requests==2.0.0\n", "requirements.txt": "requests==2.0.0\n",
+                  "requirements-audit.txt": "-r requirements.in\nplaywright==1.0.0\n"}
+        after = {**before, "requirements-audit.txt": "-r requirements.in\nplaywright==1.1.0\n"}
+        self.assertTrue(self.verify("jonathan-harris-website", before, after))
+
+    def test_malformed_duplicate_cyclic_and_missing_sources_fail_closed(self):
+        from routine_dependency_admission import requirements, resolved_requirements
+        for text in ("requests>=2.0.0\n", "requests==2.0.0\nRequests==2.0.0\n",
+                     "requests==2.0.0 \\\n", "--index-url https://example.com\n"):
+            with self.assertRaises(ValueError):
+                requirements(text)
+        files = {"requirements.in": "-r requirements-dev.in\n", "requirements-dev.in": "-r requirements.in\n"}
+        with self.assertRaises(ValueError):
+            resolved_requirements("requirements.in", files.__getitem__, set(files))
+        before = {"requirements.in": "requests==2.0.0\n"}
+        self.assertFalse(self.verify("RAMS", before, {"requirements.in": "requests==2.1.0\n"}))
+
+    def test_immutable_tree_regular_files_and_moving_heads_remain_required(self):
+        before = {"requirements.in": "requests==2.0.0\n", "requirements-runtime.lock": "requests==2.0.0\n"}
+        after = {p: "requests==2.1.0\n" for p in before}
+        def moved(responses, prefix, base, head):
+            responses[f"{prefix}/pulls/1"]["head"]["sha"] = "c" * 40
+        self.assertFalse(self.verify("RAMS", before, after, moved))
+        def truncated(responses, prefix, base, head):
+            responses[f"{prefix}/git/trees/{head}?recursive=1"]["truncated"] = True
+        with self.assertRaises(ValueError):
+            self.verify("RAMS", before, after, truncated)
+        def symlink(responses, prefix, base, head):
+            responses[f"{prefix}/git/trees/{head}?recursive=1"]["tree"][0]["mode"] = "120000"
+        with self.assertRaises(ValueError):
+            self.verify("RAMS", before, after, symlink)
+
+
 if __name__ == "__main__":
     unittest.main()
 
