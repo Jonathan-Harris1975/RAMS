@@ -16,7 +16,7 @@ from urllib.parse import quote
 SHA = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"([0-9]+)\.([0-9]+)(?:\.([0-9]+))?")
 SPEC = re.compile(r"([~^]?)([0-9]+\.[0-9]+(?:\.[0-9]+)?)")
-PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)(\[[A-Za-z0-9_,.-]+\])?==([0-9]+\.[0-9]+(?:\.[0-9]+)?)(?:\s*\\)?")
+PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)(\[[A-Za-z0-9_,.-]+\])?==([0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?(?:\+[a-z0-9]+(?:[._-][a-z0-9]+)*)?)(?:\s*\\)?", re.IGNORECASE)
 HASH = re.compile(r"--hash=sha256:([0-9a-f]{64})(?:\s*\\)?")
 NPM_SECTIONS = {"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"}
 PYTHON_INPUTS = {
@@ -238,6 +238,19 @@ def lock_consistent_with_input(input_pins, lock_pins, *, preserve_extras=False):
     return all(name in lock_pins and lock_pins[name][1] == pin[1]
                and (not preserve_extras or extras(pin[0]) <= extras(lock_pins[name][0]))
                for name, pin in input_pins.items())
+
+
+def requirements_match_lock(source_texts, lock_text):
+    """Require every direct input pin to agree with the resolved lock."""
+    inputs = {}
+    for text in source_texts:
+        pins, _ = requirements(text)
+        for name, pin in pins.items():
+            if name in inputs and inputs[name] != pin:
+                return False
+            inputs[name] = pin
+    locked, _ = requirements(lock_text)
+    return bool(inputs) and lock_consistent_with_input(inputs, locked, preserve_extras=True)
 
 
 def python_locks_consistent(name, changed, read, available):
