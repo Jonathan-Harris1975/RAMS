@@ -16,7 +16,7 @@ from urllib.parse import quote
 SHA = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"([0-9]+)\.([0-9]+)(?:\.([0-9]+))?")
 SPEC = re.compile(r"([~^]?)([0-9]+\.[0-9]+(?:\.[0-9]+)?)")
-PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)(\[[A-Za-z0-9_,.-]+\])?==((?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)(?:[0-9]+)?(?:\.[0-9]+)?)?(?:\+[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?)(?:\s*\\)?")
+PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)(\[[A-Za-z0-9_,.-]+\])?==([0-9]+\.[0-9]+(?:\.[0-9]+)?)(?:\s*\\)?")
 HASH = re.compile(r"--hash=sha256:([0-9a-f]{64})(?:\s*\\)?")
 NPM_SECTIONS = {"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"}
 PYTHON_INPUTS = {
