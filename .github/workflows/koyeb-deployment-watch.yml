@@ -135,13 +135,14 @@ jobs:
           VERIFIED_SHA: ${{ steps.replacement_instance.outputs.sha }}
           VERIFIED_SERVICE: ${{ steps.replacement_instance.outputs.service_id }}
           VERIFIED_INSTANCE: ${{ steps.replacement_instance.outputs.instance_id }}
+          VERIFIED_INSTANCE_CLI_REF: ${{ steps.replacement_instance.outputs.instance_cli_ref }}
           VERIFIED_REGIONAL_DEPLOYMENT: ${{ steps.replacement_instance.outputs.regional_deployment_id }}
         shell: bash
         run: |
           set -euo pipefail
           case "$REPLACEMENT_ACTION" in inspect|verify) ;; *) echo "Unsupported replacement action" >&2; exit 1 ;; esac
           printf -v exec_command 'koyeb instances exec %q python -- -m repo_mgmt.website_replacement_operation %q %q %q %q %q' \
-            "$VERIFIED_INSTANCE" "$REPLACEMENT_ACTION" "$VERIFIED_SHA" "$VERIFIED_INSTANCE" "$VERIFIED_REGIONAL_DEPLOYMENT" "$VERIFIED_SERVICE"
+            "$VERIFIED_INSTANCE_CLI_REF" "$REPLACEMENT_ACTION" "$VERIFIED_SHA" "$VERIFIED_INSTANCE" "$VERIFIED_REGIONAL_DEPLOYMENT" "$VERIFIED_SERVICE"
           timeout 120s script -q -e -c "$exec_command" /dev/null < /dev/null | tee website-replacement-evidence.log
       - name: Retain website replacement observation
         if: ${{ always() && steps.replacement_instance.outcome == 'success' }}
