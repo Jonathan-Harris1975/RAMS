@@ -1669,8 +1669,10 @@ async def audit_remediation_replacement(
     try:
         state = await asyncio.to_thread(AuditRemediation(cfg, r2).replace,
                                         pipeline_id, run_id, proposal.model_dump())
-    except ValueError as exc:
-        return JSONResponse(status_code=409, content={"error": str(exc)})
+    except ValueError:
+        # Validation also parses external evidence. Its exception text can
+        # contain upstream or storage details and is not a public API contract.
+        return JSONResponse(status_code=409, content={"error": "replacement evidence validation failed; no dispatch attempted"})
     except (R2Error, httpx.HTTPError):
         return JSONResponse(status_code=503, content={"error": "replacement evidence unavailable; no dispatch attempted"})
     return JSONResponse(status_code=200, content=state)

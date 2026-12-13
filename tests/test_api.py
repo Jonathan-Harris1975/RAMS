@@ -183,20 +183,34 @@ def test_replacement_endpoint_requires_authentication_and_governed_writes(monkey
         client.close()
 
 
-def test_replacement_endpoint_does_not_expose_external_errors(monkeypatch, repo_dirs):
+@pytest.mark.parametrize(
+    ('error', 'expected_status', 'expected_message'),
+    [
+        (ValueError('private upstream detail: Bearer private-evidence-token at /private/evidence.json'),
+         409, 'replacement evidence validation failed; no dispatch attempted'),
+        (api_mod.httpx.ConnectError('private upstream detail: Bearer private-evidence-token at /private/evidence.json'),
+         503, 'replacement evidence unavailable; no dispatch attempted'),
+    ],
+)
+def test_replacement_endpoint_does_not_expose_external_errors(
+    monkeypatch, repo_dirs, error, expected_status, expected_message
+):
     cfg = make_settings(repo_dirs, RMS_DRY_RUN='false', RMS_LIVE_WRITE_ENABLED='true')
     monkeypatch.setattr(api_mod, '_get_cfg', lambda: cfg)
     monkeypatch.setattr(api_mod, '_get_r2', lambda: MagicMock())
     monkeypatch.setattr(api_mod, '_auth_error_response', lambda *_: None)
-    monkeypatch.setattr(api_mod.AuditRemediation, 'replace', MagicMock(side_effect=api_mod.httpx.ConnectError('private upstream detail')))
+    monkeypatch.setattr(api_mod.AuditRemediation, 'replace', MagicMock(side_effect=error))
     proposal = {'repository': 'Jonathan-Harris1975/AIMS', 'batchId': 'a' * 64, 'planDigest': 'b' * 64,
                 'providerReservationDigest': 'c' * 64, 'sourceFindingIds': ['S-1'],
                 'replacementPr': 8, 'replacementHeadSha': 'd' * 40}
     client = TestClient(api_mod.app)
     try:
         response = client.post('/remediation/content/run-1/replacement', json=proposal)
-        assert response.status_code == 503
+        assert response.status_code == expected_status
+        assert response.json() == {'error': expected_message}
         assert 'private upstream detail' not in response.text
+        assert 'private-evidence-token' not in response.text
+        assert '/private/evidence.json' not in response.text
     finally:
         client.close()
 
