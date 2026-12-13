@@ -1136,12 +1136,22 @@ class PythonInputLockConsistencyTests(unittest.TestCase):
                            ("jonathan-harris-website", "requirements.txt")):
             before = {"requirements.in": "requests==2.0.0\n",
                       lock: "requests==2.0.0\nurllib3==2.0.0\n"}
-            invalid = {"requirements.in": "requests==2.1.0\n",
+            invalid = {**before, "requirements.in": "requests==2.1.0\n",
                        lock: "requests==2.0.0\nurllib3==2.1.0\n"}
+            valid = {**invalid, lock: "requests==2.1.0\nurllib3==2.1.0\n"}
+            if repo == "RAMS":
+                before.update({
+                    "requirements-dev.in": "-r requirements.in\npytest==9.0.0\n",
+                    "requirements-dev.txt": "requests==2.0.0\npytest==9.0.0\nurllib3==2.0.0\n",
+                })
+                invalid["requirements-dev.in"] = before["requirements-dev.in"]
+                valid["requirements-dev.in"] = before["requirements-dev.in"]
+                invalid["requirements-dev.txt"] = "requests==2.0.0\npytest==9.0.0\nurllib3==2.1.0\n"
+                valid["requirements-dev.txt"] = "requests==2.1.0\npytest==9.0.0\nurllib3==2.1.0\n"
             with self.subTest(repo=repo):
                 self.assertFalse(self.verify(repo, before, invalid))
                 self.assertFalse(self.verify(repo, before, {**before, "requirements.in": invalid["requirements.in"]}))
-                self.assertTrue(self.verify(repo, before, {**invalid, lock: "requests==2.1.0\nurllib3==2.1.0\n"}))
+                self.assertTrue(self.verify(repo, before, valid))
                 self.assertTrue(self.verify(repo, before, {**before, lock: invalid[lock]}))
                 self.assertFalse(self.verify(repo, before, {**before, lock: "requests==2.1.0\nurllib3==2.1.0\n"}))
                 self.assertFalse(self.verify(repo, before, {**before, lock: "urllib3==2.1.0\n"}))
@@ -1200,7 +1210,11 @@ class PythonInputLockConsistencyTests(unittest.TestCase):
 
     def test_immutable_tree_regular_files_and_moving_heads_remain_required(self):
         before = {"requirements.in": "requests==2.0.0\n", "requirements-runtime.lock": "requests==2.0.0\n"}
+        before.update({"requirements-dev.in": "-r requirements.in\npytest==9.0.0\n",
+                       "requirements-dev.txt": "requests==2.0.0\npytest==9.0.0\n"})
         after = {p: "requests==2.1.0\n" for p in before}
+        after["requirements-dev.in"] = "-r requirements.in\npytest==9.0.0\n"
+        after["requirements-dev.txt"] = "requests==2.1.0\npytest==9.0.0\n"
         def moved(responses, prefix, base, head):
             responses[f"{prefix}/pulls/1"]["head"]["sha"] = "c" * 40
         self.assertFalse(self.verify("RAMS", before, after, moved))
