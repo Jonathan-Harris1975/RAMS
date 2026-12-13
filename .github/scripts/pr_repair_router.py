@@ -6,6 +6,7 @@ logs, secret values or untrusted workflow artifacts execute in this job.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import urllib.request
 from pathlib import Path
 from kilo_webhook_url import valid_kilo_webhook_url
 from kilo_failure_classifier import repairable_failed_steps
+from maintenance_operation_evidence import repair_origin_receipt
 
 REPO = os.environ["GITHUB_REPOSITORY"]
 TOKEN = os.environ["GH_TOKEN"]
@@ -340,6 +342,37 @@ def explicit_rejection_status(body: str, marker: str) -> bool:
     return bool(match and int(match.group(1)) not in (408, 409))
 
 
+def escalate_handoff(comments: list[dict], marker: str, reason: str) -> bool:
+    """Annotate one trusted reservation, retaining its original delivery state.
+
+    A PATCH of the existing reservation is naturally idempotent across concurrent
+    sweeps. It creates no new provider request or issue, and an uncertain PATCH
+    is reconciled by reading that same comment on the next sweep.
+    """
+    escalation = marker.replace("kilo-auto-repair:", "kilo-repair-escalation:")
+    if any(escalation in str(comment.get("body") or "") for comment in comments):
+        return True
+    candidates = [comment for comment in comments if type(comment.get("id")) is int]
+    if not candidates:
+        return False
+    comment_id = max(candidates, key=lambda comment: comment["id"])["id"]
+    current = api("GET", f"/repos/{REPO}/issues/comments/{comment_id}")
+    if (not isinstance(current, dict) or current.get("user", {}).get("login") != "github-actions[bot]"
+            or marker not in str(current.get("body") or "")):
+        return False
+    body = current["body"]
+    if escalation in body:
+        return True
+    if len(body) > 60000:
+        raise RuntimeError("Repair reservation exceeds bounded escalation size")
+    receipt = api("PATCH", f"/repos/{REPO}/issues/comments/{comment_id}", {"body":
+        body + f"\n\n{escalation}\nReconciliation required: {reason} "
+        "The existing reservation and attempt limit remain in force."})
+    if not isinstance(receipt, dict) or receipt.get("id") != comment_id:
+        raise RuntimeError("Could not verify the repair escalation receipt")
+    return True
+
+
 def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
     number, sha = pr["number"], pr["head"]["sha"]
     marker = f"<!-- kilo-auto-repair:{sha}:{kind} -->"
@@ -360,6 +393,10 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
         except (ValueError, TypeError):
             age = None
         if age is None or age >= 6 * 3600:
+            escalate_handoff(matching_markers, marker,
+                             "The accepted or uncertain handoff has no verified final outcome. "
+                             "Establish the original provider task identity and authenticated terminal outcome "
+                             "before retrying; elapsed time and missing callbacks do not authorise another dispatch.")
             print(f"::warning::PR #{number} has a stale or unverified Kilo handoff; "
                   "confirm its outcome with Kilo before retrying.")
         else:
@@ -368,6 +405,14 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
     if matching_markers:
         print(f"PR #{number} has an explicit rejected handoff; a bounded retry is eligible.")
     if sum(f":{kind} -->" in c["body"] for c in markers) >= 2:
+        exhausted = [c for c in markers if f":{kind} -->" in c["body"]]
+        # Preserve the final attempt's exact source identity even if the current
+        # PR moved after the durable two-attempt budget was consumed.
+        last = max(exhausted, key=lambda c: c.get("id", 0))
+        last_marker = last["body"].replace(r"\n", "\n").splitlines()[0]
+        escalate_handoff(exhausted, last_marker,
+                         "The two-attempt repair budget is exhausted. Inspect the retained provider rejection "
+                         "or repair evidence and resolve the cause through governed operator recovery.")
         print(f"::warning::PR #{number} exhausted its two {kind} repair attempts; inspect the repair agent's results.")
         return 'attempt-limit'
     # A workflow-run event can be delayed while the PR advances. Never send
@@ -465,12 +510,15 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
                "source_pr_number": number, "target_branch": branch, "target_base_sha": expected_base,
                "repair_mode": "existing-pr-only", "allow_new_pull_request": False,
                "kind": kind, "task": instruction, "findings": findings[:12]}
+    origin_receipt = repair_origin_receipt(pr, kind)
+    origin_suffix = f"\n{origin_receipt}" if origin_receipt else ""
     # Optional durable coordination is enabled only with all required scoped
     # credentials. Existing GitHub reservations remain the final handoff guard.
     recovery_flag = os.environ.get("RAMS_RECOVERY_COORDINATION_ENABLED", "").strip().lower()
     if recovery_flag not in {"", "false", "true"}:
         raise RuntimeError("Invalid RAMS recovery coordination flag")
     orchestrator = None
+    dispatch_context = None
     if recovery_flag == "true":
         from repo_mgmt.d1_coordinator import D1Coordinator
         from repo_mgmt.recovery_dispatch import reserve_repair
@@ -493,11 +541,36 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
             print(f"PR #{number} has an active or exhausted durable repair claim; skipping.")
             return 'durable-claim-unavailable'
 
+        # This is our own trusted dispatch context, not a guessed provider task
+        # schema. The configured trigger's private URL is only fingerprinted;
+        # it does not establish provider-account or cloud-session identity.
+        dispatch_context = {
+            "schema": "rams-provider-dispatch/v1",
+            "operation_id": f"github:{REPO}:pr:{number}",
+            "repository": REPO, "pr_number": number, "target_branch": branch,
+            "target_base_sha": expected_base, "source_sha": sha,
+            "incident_key": _identity.incident_key, "attempt_key": _identity.attempt_key,
+            "owner": owner, "workflow_run": os.environ["GITHUB_RUN_ID"],
+            "workflow_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
+            "provider": "kilo", "configured_trigger_fingerprint": hashlib.sha256(url.encode()).hexdigest(),
+            "provider_account": None, "provider_task_identity": None,
+            "identity_state": "unavailable_from_trigger_contract",
+            "maintenance_origin": origin_receipt or None,
+            "request_digest": hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+        }
+        from repo_mgmt.recovery_evidence import write_evidence
+        write_evidence(
+            orchestrator.r2_client, repo=REPO.split("/")[1], kind="attempts",
+            incident_key=_identity.incident_key, head_sha=_identity.head_sha,
+            record={"outcome": "reserved_before_dispatch", "dispatch": dispatch_context},
+        )
+
     # Write the deduplication marker before contacting Kilo. If the later
     # acknowledgement update fails, an event retry still sees the reservation.
     reservation = api("POST", f"/repos/{REPO}/issues/{number}/comments", {"body":
         f"{marker}\ndispatch-state: pending\nAutonomous Kilo repair handoff reserved for the current {kind} findings. "
-        "If delivery outcome is uncertain, inspect Kilo before retrying; the source PR remains governed by its normal checks."})
+        "If delivery outcome is uncertain, inspect Kilo before retrying; the source PR remains governed by its normal checks."
+        + origin_suffix})
     reservation_id = (reservation or {}).get("id") if isinstance(reservation, dict) else None
     if not isinstance(reservation_id, int):
         raise RuntimeError("Could not persist the repair handoff deduplication marker")
@@ -529,7 +602,7 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
                 api("PATCH", f"/repos/{REPO}/issues/comments/{reservation_id}", {"body":
                     f"{marker}\ndispatch-state: rejected-http-{exc.code}\n"
                     f"Kilo explicitly rejected this repair handoff with HTTP {exc.code}; "
-                    "one bounded retry remains available after correcting or clearing the rejection."})
+                    "one bounded retry remains available after correcting or clearing the rejection." + origin_suffix})
             except Exception:
                 print("::warning::Kilo rejected the repair handoff, but its reservation could not be marked retryable; automatic retry remains suppressed.")
         if 400 <= exc.code < 500 and exc.code not in (408, 409) and not durable_rejection_recorded:
@@ -564,7 +637,8 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
                 head_sha=_identity.head_sha,
                 record={"outcome": "accepted", "attempt_key": _identity.attempt_key,
                         "owner": owner, "pr_number": number, "kind": kind,
-                        "source_sha": sha, "provider": "kilo"},
+                        "source_sha": sha, "provider": "kilo", "dispatch": dispatch_context,
+                        "reservation_comment_id": reservation_id},
             )
             handoff_recorded = True
         except Exception:
@@ -573,7 +647,7 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
         try:
             api("PATCH", f"/repos/{REPO}/issues/comments/{reservation_id}", {"body":
                 f"{marker}\ndispatch-state: accepted\nKilo accepted the repair request for {kind}. "
-                "The source PR remains governed by its normal checks."})
+                "The source PR remains governed by its normal checks." + origin_suffix})
         except Exception:
             print("::warning::Kilo accepted repair, but the persisted reservation marker could not be updated.")
     else:
