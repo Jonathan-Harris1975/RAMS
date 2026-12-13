@@ -16,7 +16,7 @@ from urllib.parse import quote
 SHA = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"([0-9]+)\.([0-9]+)(?:\.([0-9]+))?")
 SPEC = re.compile(r"([~^]?)([0-9]+\.[0-9]+(?:\.[0-9]+)?)")
-PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)(\[[A-Za-z0-9_,.-]+\])?==([0-9]+\.[0-9]+(?:\.[0-9]+)?)(?:\s*\\)?")
+PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)(\[[A-Za-z0-9_,.-]+\])?==([0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?(?:\+[a-z0-9]+(?:[._-][a-z0-9]+)*)?)(?:\s*\\)?", re.IGNORECASE)
 HASH = re.compile(r"--hash=sha256:([0-9a-f]{64})(?:\s*\\)?")
 NPM_SECTIONS = {"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"}
 PYTHON_INPUTS = {
@@ -26,6 +26,17 @@ PYTHON_INPUTS = {
         for k in ("bootstrap", "build", "dev", "lock-tools")
     }},
     "jonathan-harris-website": {"requirements.in": "requirements.txt"},
+}
+PYTHON_LOCK_INPUTS = {
+    "HIVE": {"requirements.txt": ("requirements.in",)},
+    "RAMS": {
+        "requirements-runtime.lock": ("requirements.in",),
+        "requirements-bootstrap.txt": ("requirements-bootstrap.in",),
+        "requirements-build.txt": ("requirements-build.in",),
+        "requirements-dev.txt": ("requirements.in", "requirements-dev.in"),
+        "requirements-lock-tools.txt": ("requirements-lock-tools.in",),
+    },
+    "jonathan-harris-website": {"requirements.txt": ("requirements.in",)},
 }
 PYTHON_EXTRA_LOCKS = {"HIVE": {"requirements-dev.txt"}, "jonathan-harris-website": {"requirements-audit.txt"}}
 BLOCKING = {"dependency:manual", "autonomy:human-hold", "autonomy:council-freeze",
@@ -229,6 +240,19 @@ def lock_consistent_with_input(input_pins, lock_pins, *, preserve_extras=False):
                for name, pin in input_pins.items())
 
 
+def requirements_match_lock(source_texts, lock_text):
+    """Require every direct input pin to agree with the resolved lock."""
+    inputs = {}
+    for text in source_texts:
+        pins, _ = requirements(text)
+        for name, pin in pins.items():
+            if name in inputs and inputs[name] != pin:
+                return False
+            inputs[name] = pin
+    locked, _ = requirements(lock_text)
+    return bool(inputs) and lock_consistent_with_input(inputs, locked, preserve_extras=True)
+
+
 def python_locks_consistent(name, changed, read, available):
     pairs = PYTHON_INPUTS[name]
     extra = PYTHON_EXTRA_LOCKS.get(name, set())
@@ -312,7 +336,12 @@ def verified_routine_dependency_update(pr, paths, get, repo, default_branch):
     def read(path, source):
         return read_blob(get, repo, source[path])
     if python:
-        if any(p in files and lock not in files for p, lock in pairs.items()):
+        lock_inputs = PYTHON_LOCK_INPUTS.get(name, {})
+        required_locks = {
+            lock for lock, inputs in lock_inputs.items()
+            if any(source in files for source in inputs)
+        }
+        if not required_locks <= files:
             return False
         if not all(requirements_update(read(p, old), read(p, new)) for p in files):
             return False
