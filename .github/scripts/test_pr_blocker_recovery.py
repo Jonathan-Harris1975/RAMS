@@ -71,6 +71,72 @@ class Recovery(unittest.TestCase):
         api.assert_not_called()
         trigger.assert_not_called()
 
+    def test_unresolved_handoff_escalates_once_without_dispatch_on_restart(self):
+        marker = "<!-- kilo-auto-repair:" + "a" * 40 + ":review -->"
+        comment = {"id": 9, "user": {"login": "github-actions[bot]"},
+                   "body": marker + "\ndispatch-state: accepted\nOriginal acceptance retained.",
+                   "created_at": "2020-01-01T00:00:00Z"}
+        original = comment["body"]
+        patches = []
+        def api(method, path, payload=None):
+            self.assertEqual(path, "/repos/owner/repo/issues/comments/9")
+            if method == "PATCH":
+                patches.append(payload)
+                comment["body"] = payload["body"]
+            return copy.deepcopy(comment)
+        with (patch.object(m.router, "all_pages", side_effect=lambda path: [copy.deepcopy(comment)]),
+              patch.object(m.router, "api", side_effect=api),
+              patch.object(m.router.urllib.request, "urlopen") as provider):
+            for _ in range(3):
+                self.assertEqual(m.router.dispatch(self.pr, "review", ["finding"]), "already-requested")
+        self.assertEqual(len(patches), 1)
+        self.assertTrue(comment["body"].startswith(original))
+        self.assertIn("kilo-repair-escalation:", comment["body"])
+        self.assertIn("authenticated terminal outcome", comment["body"])
+        provider.assert_not_called()
+
+    def test_escalation_recovers_lost_acknowledgement_without_duplicate(self):
+        marker = "<!-- kilo-auto-repair:" + "a" * 40 + ":review -->"
+        comment = {"id": 9, "user": {"login": "github-actions[bot]"},
+                   "body": marker + "\ndispatch-state: pending"}
+        def api(method, path, payload=None):
+            if method == "PATCH":
+                comment["body"] = payload["body"]
+                raise RuntimeError("response lost after persistence")
+            return copy.deepcopy(comment)
+        with patch.object(m.router, "api", side_effect=api) as github:
+            with self.assertRaisesRegex(RuntimeError, "response lost"):
+                m.router.escalate_handoff([copy.deepcopy(comment)], marker, "unresolved")
+            self.assertTrue(m.router.escalate_handoff([copy.deepcopy(comment)], marker, "unresolved"))
+        self.assertEqual(github.call_count, 2)
+
+    def test_escalation_rechecks_trusted_reservation_before_mutation(self):
+        marker = "<!-- kilo-auto-repair:" + "a" * 40 + ":review -->"
+        original = {"id": 9, "user": {"login": "github-actions[bot]"}, "body": marker + "\ndispatch-state: pending"}
+        for changed in ({**original, "body": "unrelated comment"},
+                        {**original, "user": {"login": "untrusted"}}):
+            with self.subTest(changed=changed), patch.object(m.router, "api", return_value=changed) as github:
+                self.assertFalse(m.router.escalate_handoff([original], marker, "unresolved"))
+                github.assert_called_once_with("GET", "/repos/owner/repo/issues/comments/9")
+
+    def test_exhaustion_escalation_preserves_rejection_and_budget(self):
+        marker = "<!-- kilo-auto-repair:" + "a" * 40 + ":review -->"
+        comments = [{"id": n, "user": {"login": "github-actions[bot]"},
+                     "body": marker + "\ndispatch-state: rejected-http-429"} for n in (1, 2)]
+        def api(method, path, payload=None):
+            self.assertEqual(path, "/repos/owner/repo/issues/comments/2")
+            if method == "PATCH":
+                comments[1]["body"] = payload["body"]
+            return copy.deepcopy(comments[1])
+        with (patch.object(m.router, "all_pages", side_effect=lambda path: copy.deepcopy(comments)),
+              patch.object(m.router, "api", side_effect=api) as github,
+              patch.object(m.router.urllib.request, "urlopen") as provider):
+            for _ in range(2):
+                self.assertEqual(m.router.dispatch(self.pr, "review", ["finding"]), "attempt-limit")
+        self.assertEqual(github.call_count, 2)
+        self.assertTrue(m.router.explicit_rejection_status(comments[1]["body"], marker))
+        provider.assert_not_called()
+
     def setUp(self):
         self.pr = {
             "number": 7,

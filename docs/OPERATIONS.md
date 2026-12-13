@@ -109,6 +109,106 @@ AIMS normally sends this request automatically after final report publication an
 
 The current JSON contract is `website-audit-report/v2` with remediation contract `rams-website/v1`; RAMS also accepts retained `website-audit-report/v1` reports for backward compatibility. Version 2 is accepted only when `reportStatus` is `complete`, `operational.ramsDispatchPermitted` is true, and its retention policy matches the governed post-acceptance contract. RAMS consumes the council `masterIssueLedger` as the governed work queue. A row can become an autonomous code fix only when it explicitly carries `classification: code_fix`, `confidence: Confirmed`, an approved `fixClass`, exact `affectedPaths`, deterministic remediation, evidence, and non-empty `sourceFindingIds`; everything else fails closed to review/guidance.
 
+### Reconcile an existing merged replacement
+
+Use `POST /remediation/{pipeline}/{runId}/replacement` only after a replacement has
+merged through the repository's ordinary protections. The route uses the same
+bearer authentication and single-worker, single-instance live-write requirement
+as existing mutations. It performs evidence reconciliation without dispatching
+provider work or changing either PR. The proposal is deliberately revision-bound:
+
+```json
+{
+  "repository": "OWNER/REPOSITORY",
+  "batchId": "ORIGINAL_64_HEX_BATCH_ID",
+  "planDigest": "SHA256_OF_ORIGINAL_PLAN_CANONICAL_JSON",
+  "providerReservationDigest": "SHA256_OF_ORIGINAL_RESERVATION_CANONICAL_JSON",
+  "sourceFindingIds": ["ORIGINAL_FINDING_ID"],
+  "replacementPr": 123,
+  "replacementHeadSha": "EXACT_40_HEX_REVIEWED_HEAD"
+}
+```
+
+Read the existing authenticated remediation status to identify its immutable
+`planKey`. Read that private plan and its adjacent `provider-reservation.json`
+through the existing authorised storage access. Digests use the existing
+`repo_mgmt.audit_remediation.digest()` algorithm: SHA-256 over UTF-8 JSON with
+sorted keys, separators `(',', ':')` and ASCII escaping. Do not hash an API
+wrapper or substitute current `latest` evidence. The route independently checks
+the retained source audit digest, repository, run, batch, complete finding set,
+plan and reservation before collecting any replacement evidence.
+
+The original PR must remain closed and unmerged. The replacement must be merged
+on the exact proposed head in the configured repository/base. RAMS re-fetches the
+complete diff, scoped regression test, required head workflows, actual merge
+revision's deployment workflow and live revision. A later deployed descendant
+qualifies only when the repaired source and regression artefacts are unchanged.
+An existing generated-page-to-canonical-source mapping, or changes to protected
+test infrastructure, additionally require the real owner's exact-head approval
+to have been valid at merge time. A service credential cannot grant that approval.
+
+Successful reconciliation writes a create-once adjacent `replacement.json` with
+schema `audit-remediation-replacement/v1`. It preserves the original batch,
+closed/unmerged PR, plan and reservation, and links the reviewed replacement head,
+merge SHA, deployed SHA and verification evidence. State adds
+`resolutionBasis: verified_replacement` and `replacementReceipt`; existing batch
+fields retain their original identities. `findingDispositions` lists each retained
+row, its source digest and either verified mapping, pending work, unchanged review
+hold or original deferred guidance. Resolving one batch never clears unrelated
+mandatory review rows or creates a completion receipt while they remain.
+
+Identical requests replay the receipt; conflicting replacements return 409. A
+crash after receipt persistence is repaired by the existing sweep/status path.
+An unavailable GitHub/storage source returns 503 and retains the original fence.
+After a lost response, read the same status or replay exactly the same proposal;
+do not delete the reservation or launch another repair. Roll back runtime code
+through the ordinary protected release path if necessary, preserving the private
+receipt. An older reader may ignore additive fields; it must not erase them or
+relabel the original PR as merged. Forward repair is the preferred response to a
+new evidence-validation defect.
+
+### Kilo missing-outcome contract boundary
+
+The current production router calls a configured Kilo **webhook trigger**. HTTP
+acceptance is evidence of a handoff, not task completion. With the existing
+durable-coordination flag enabled, the router now retains the original repository,
+PR, branch, source/base SHAs, incident/attempt, owner fence, workflow run/attempt,
+request digest and maintenance-origin receipt before contacting the provider.
+It retains the same context and GitHub reservation ID after acceptance. Private
+trigger URLs and tokens never enter these receipts; a trigger fingerprint is
+only configuration correlation and does not establish a provider account.
+
+As verified on 13 December 2026, the existing trigger contract does not supply a
+supported task/account identity and authenticated lookup/callback binding to this
+dispatch. The official [Cloud Agent documentation](https://kilo.ai/docs/code-with-ai/platforms/cloud-agent)
+describes trigger execution history. The official hosted-client
+[contract](https://github.com/Kilo-Org/kilocode/blob/a360e0ee2a86c9bfab2aa46565dfe7e2571c75a1/packages/opencode/src/kilocode/cloud/contracts.ts)
+and [client](https://github.com/Kilo-Org/kilocode/blob/a360e0ee2a86c9bfab2aa46565dfe7e2571c75a1/packages/opencode/src/kilocode/cloud/client.ts)
+use cloud-agent session/message identities and scoped hosted authentication;
+they do not establish how the current trigger reservation maps to those identities.
+The retained legacy website reservation contains only `planKey`, `repository`
+and `workflowRun`.
+
+Consequently, `reconcile_provider_task()` remains a trusted-runtime helper, with
+no guessed production adapter. `provider_task_identity` and `provider_account`
+are explicitly unknown in dispatch context. Activation needs the existing
+provider to expose a supported stable trigger-execution identity, its account
+scope, authenticated terminal-state readback/callback, and a supported means of
+correlating a response lost after acceptance. Any eventual failed/cancelled state
+must establish that the original task can no longer write the authorised branch.
+Provider completion must then link an authorised repaired head to the original
+dispatch before normal checks, protected merge and release verification can close
+the maintenance operation.
+
+The current sweep keeps accepted/uncertain reservations fenced. At six hours (or
+when reservation age is unavailable), it annotates the existing trusted GitHub
+reservation with one durable reconciliation escalation; duplicate sweeps and a
+lost PATCH acknowledgement reuse that comment. Two definitive rejected attempts
+produce one exhaustion escalation. Neither escalation renews a budget, deletes
+history, releases a coordinator claim or dispatches another task. Resolve the
+named evidence prerequisite through existing provider access; do not treat time,
+404s, a missing callback or a green unrelated revision as terminal evidence.
+
 ## Model defaults
 
 Model defaults are operator-configured with bounded provider fallback. Automatic model qualification and downstream promotion are retired. See `docs/MODEL_GOVERNANCE.md`.

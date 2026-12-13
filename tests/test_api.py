@@ -155,6 +155,52 @@ def install_ready_validation_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def test_replacement_endpoint_requires_authentication_and_governed_writes(monkeypatch, repo_dirs):
+    cfg = make_settings(repo_dirs, RMS_ENVIRONMENT='production', RMS_ALLOW_UNAUTHENTICATED_DEV='false',
+                        RMS_API_KEY='test-owner-service-key', RMS_DRY_RUN='false', RMS_LIVE_WRITE_ENABLED='true')
+    monkeypatch.setattr(api_mod, '_get_cfg', lambda: cfg)
+    monkeypatch.setattr(api_mod, '_get_r2', lambda: MagicMock())
+    reconcile = MagicMock(return_value={'status': 'attention_required'})
+    monkeypatch.setattr(api_mod.AuditRemediation, 'replace', reconcile)
+    proposal = {'repository': 'Jonathan-Harris1975/AIMS', 'batchId': 'a' * 64, 'planDigest': 'b' * 64,
+                'providerReservationDigest': 'c' * 64, 'sourceFindingIds': ['S-1'],
+                'replacementPr': 8, 'replacementHeadSha': 'd' * 40}
+    client = TestClient(api_mod.app)
+    try:
+        route = '/remediation/content/run-1/replacement'
+        assert client.post(route, json=proposal).status_code == 401
+        reconcile.assert_not_called()
+        headers = {'Authorization': 'Bearer test-owner-service-key'}
+        assert client.post(route, json={**proposal, 'allow_scope_override': True}, headers=headers).status_code == 422
+        response = client.post(route, json=proposal, headers=headers)
+        assert response.status_code == 200
+        assert response.json()['status'] == 'attention_required'
+        reconcile.assert_called_once_with('content', 'run-1', proposal)
+        monkeypatch.setattr(api_mod, 'process_local_idempotency_safe', lambda _: False)
+        assert client.post(route, json=proposal, headers=headers).status_code == 409
+        assert reconcile.call_count == 1
+    finally:
+        client.close()
+
+
+def test_replacement_endpoint_does_not_expose_external_errors(monkeypatch, repo_dirs):
+    cfg = make_settings(repo_dirs, RMS_DRY_RUN='false', RMS_LIVE_WRITE_ENABLED='true')
+    monkeypatch.setattr(api_mod, '_get_cfg', lambda: cfg)
+    monkeypatch.setattr(api_mod, '_get_r2', lambda: MagicMock())
+    monkeypatch.setattr(api_mod, '_auth_error_response', lambda *_: None)
+    monkeypatch.setattr(api_mod.AuditRemediation, 'replace', MagicMock(side_effect=api_mod.httpx.ConnectError('private upstream detail')))
+    proposal = {'repository': 'Jonathan-Harris1975/AIMS', 'batchId': 'a' * 64, 'planDigest': 'b' * 64,
+                'providerReservationDigest': 'c' * 64, 'sourceFindingIds': ['S-1'],
+                'replacementPr': 8, 'replacementHeadSha': 'd' * 40}
+    client = TestClient(api_mod.app)
+    try:
+        response = client.post('/remediation/content/run-1/replacement', json=proposal)
+        assert response.status_code == 503
+        assert 'private upstream detail' not in response.text
+    finally:
+        client.close()
+
+
 def test_health_reports_exact_contract(
     monkeypatch: pytest.MonkeyPatch, repo_dirs: tuple[Path, Path]
 ) -> None:

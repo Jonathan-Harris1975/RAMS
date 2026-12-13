@@ -20,9 +20,10 @@ from pathlib import Path as FilePath
 from collections.abc import AsyncIterator
 from typing import Annotated, Any, Literal
 
+import httpx
 from fastapi import BackgroundTasks, Body, FastAPI, Header, Path, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -168,6 +169,19 @@ class RunRequest(BaseModel):
     dry_run: bool | None = None
     audit_json_key: str | None = None
     audit_session_id: str | None = None
+
+
+class AuditReplacementRequest(BaseModel):
+    """Immutable proposal for evidence-backed reconciliation, never a new repair."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    repository: str = Field(min_length=3, max_length=200)
+    batchId: str = Field(pattern=r"^[0-9a-f]{64}$")
+    planDigest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    providerReservationDigest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    sourceFindingIds: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(min_length=1, max_length=100)
+    replacementPr: int = Field(gt=0, le=1_000_000)
+    replacementHeadSha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
 
 
@@ -1633,6 +1647,32 @@ async def audit_remediation_status(
             return JSONResponse(status_code=200, content={"status": "attention_required", "pipeline": pipeline_id,
                 "runId": run_id, "error": report.get("error") or "dry-run report cannot certify live remediation"})
         return JSONResponse(status_code=202, content={"status": "pending", "pipeline": pipeline_id, "runId": run_id})
+    return JSONResponse(status_code=200, content=state)
+
+
+@app.post("/remediation/{pipeline_id}/{run_id}/replacement")
+async def audit_remediation_replacement(
+    pipeline_id: Annotated[Literal["website", "content"], Path()],
+    run_id: Annotated[str, Path(pattern=r"^[A-Za-z0-9._:-]{1,128}$")],
+    proposal: AuditReplacementRequest,
+    request: Request,
+    authorization: Annotated[str | None, Header()] = None,
+) -> JSONResponse:
+    auth_error = _auth_error_response(authorization, request)
+    if auth_error is not None:
+        return auth_error
+    cfg, r2 = _get_cfg(), _get_r2()
+    if cfg is None or r2 is None:
+        return JSONResponse(status_code=503, content={"error": "remediation storage unavailable"})
+    if not cfg.live_write_permitted or not process_local_idempotency_safe(cfg):
+        return JSONResponse(status_code=409, content={"error": "governed single-worker live writes are required"})
+    try:
+        state = await asyncio.to_thread(AuditRemediation(cfg, r2).replace,
+                                        pipeline_id, run_id, proposal.model_dump())
+    except ValueError as exc:
+        return JSONResponse(status_code=409, content={"error": str(exc)})
+    except (R2Error, httpx.HTTPError):
+        return JSONResponse(status_code=503, content={"error": "replacement evidence unavailable; no dispatch attempted"})
     return JSONResponse(status_code=200, content=state)
 
 

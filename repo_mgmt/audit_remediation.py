@@ -10,6 +10,7 @@ import json
 import re
 import threading
 import time
+from datetime import datetime
 from typing import Any, Callable
 from urllib.parse import quote
 
@@ -119,6 +120,9 @@ class AuditRemediation:
         with _LOCKS[pipeline]:
             root = prefix(self.cfg, pipeline, run_id)
             state = self.read(f"{root}/state.json")
+            if self._restore_replacements(state, root):
+                self.write(f"{root}/state.json", state)
+                self._publish_progress(state, root)
             if state.get("classificationCorrection"):
                 # Persisted correction and publication are separate writes. Retry
                 # interrupted publication even when no new row needs correction.
@@ -211,6 +215,8 @@ class AuditRemediation:
         with _LOCKS[pipeline]:
             root = prefix(self.cfg, pipeline, run_id)
             state = self.read(f"{root}/state.json")
+            if self._restore_replacements(state, root):
+                self.write(f"{root}/state.json", state)
             if state.get("status") in {"completed", "attention_required"} and not any(
                     b.get("status") != "verified" for b in state.get("batches", [])):
                 self._publish_progress(state, root)
@@ -232,6 +238,272 @@ class AuditRemediation:
             self.write(f"{root}/state.json", state)
             self._publish_progress(state, root)
             return state
+
+    def _replacement_binding(self, state: dict[str, Any], batch: dict[str, Any]) -> dict[str, Any]:
+        """Bind reconciliation to immutable original work, never a new dispatch."""
+        root = prefix(self.cfg, state["pipeline"], state["runId"])
+        expected_key = f"{root}/groups/{batch['id']}.json"
+        if batch.get("planKey") != expected_key:
+            raise ValueError("original audit plan identity mismatch")
+        plan = self.read(expected_key)
+        expected = {"repository": state["repository"], "pipeline": state["pipeline"],
+                    "runId": state["runId"], "batchId": batch["id"],
+                    "auditJsonKey": state["auditJsonKey"], "auditDigest": state["auditDigest"]}
+        if (any(plan.get(k) != v for k, v in expected.items())
+                or plan.get("tasks") != batch.get("tasks")
+                or plan.get("branch") != batch.get("branch")
+                or plan.get("sourceSha") != batch.get("sourceSha")
+                or plan.get("regressionTestPath") != batch.get("regressionTestPath")
+                or plan.get("baseBranch") != self.cfg.repo_branch_for(state["pipeline"])):
+            raise ValueError("original audit plan changed")
+        if digest(self.read(state["auditJsonKey"])) != state["auditDigest"]:
+            raise ValueError("original audit source digest mismatch")
+        reservation_key = expected_key.removesuffix(".json") + "/provider-reservation.json"
+        if not self.r2.object_exists(self.cfg.r2_bucket_audits, reservation_key):
+            raise ValueError("original provider reservation is unavailable")
+        reservation = self.read(reservation_key)
+        if (reservation.get("planKey") != expected_key or reservation.get("repository") != state["repository"]
+                or not str(reservation.get("workflowRun") or "").isdigit()):
+            raise ValueError("original provider reservation identity mismatch")
+        return {**expected, "planKey": expected_key, "planDigest": digest(plan),
+                "providerReservationKey": reservation_key, "providerReservationDigest": digest(reservation),
+                "sourceFindingIds": sorted({finding for task in batch["tasks"]
+                                             for finding in task.get("sourceFindingIds", [])})}
+
+    def _owner_approved_at_merge(self, repository: str, pr: dict[str, Any]) -> bool:
+        """Read existing exact-head approval syntax; preserve validity at merge time."""
+        def stamp(value: Any) -> float:
+            if not isinstance(value, str):
+                raise ValueError("approval timestamp unavailable")
+            date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if date.tzinfo is None:
+                raise ValueError("approval timestamp must include offset")
+            return date.timestamp()
+        merged = stamp(pr.get("merged_at"))
+        owner, head = repository.split("/", 1)[0], pr["head"]["sha"]
+        reviews: list[dict[str, Any]] = []
+        comments: list[dict[str, Any]] = []
+        for kind, destination in (("reviews", reviews), ("comments", comments)):
+            lane = "pulls" if kind == "reviews" else "issues"
+            for page in range(1, 11):
+                rows = self.github("GET", f"/repos/{repository}/{lane}/{pr['number']}/{kind}?per_page=100&page={page}")
+                if not isinstance(rows, list):
+                    return False
+                destination.extend(row for row in rows if row.get("user", {}).get("login") == owner)
+                if len(rows) < 100:
+                    break
+            else:
+                return False
+        dated = [(stamp(row.get("submitted_at")), row) for row in reviews if row.get("state") != "PENDING"]
+        dated = [(at, row) for at, row in dated if at <= merged]
+        latest = max(dated, key=lambda item: item[0], default=None)
+        if (latest and 0 <= merged - latest[0] <= 7 * 86400
+                and latest[1].get("state") == "APPROVED" and latest[1].get("commit_id") == head):
+            return True
+        commands = {f"/risk-approve {head}", f"/risk-approve-and-merge {head}"}
+        for row in comments:
+            if " ".join(str(row.get("body") or "").split()) not in commands:
+                continue
+            at = stamp(row.get("created_at"))
+            # Edited comments cannot retroactively authorise a past merge.
+            edited = stamp(row.get("updated_at") or row.get("created_at"))
+            if 0 <= merged - at <= 7 * 86400 and edited <= merged and (latest is None or at > latest[0]):
+                return True
+        return False
+
+    def replace(self, pipeline: str, run_id: str, request: dict[str, Any]) -> dict[str, Any]:
+        """Verify a merged replacement without relabelling the original failed PR.
+
+        The authenticated API can request factual reconciliation. Only original
+        scope or the existing governed canonical-source mapping is accepted; any
+        protected test infrastructure also requires the repository owner's real
+        exact-head approval. Caller claims never substitute for GitHub evidence.
+        """
+        with _LOCKS[pipeline]:
+            root = prefix(self.cfg, pipeline, run_id)
+            state = self.read(f"{root}/state.json")
+            repository = "/".join(parse_github_repo(self.cfg.repo_url_for(pipeline)))
+            if state.get("repository") != repository or request.get("repository") != repository:
+                raise ValueError("replacement repository mismatch")
+            matches = [b for b in state.get("batches", []) if b.get("id") == request.get("batchId")]
+            if len(matches) != 1:
+                raise ValueError("original batch not found")
+            batch = matches[0]
+            binding = self._replacement_binding(state, batch)
+            if (request.get("planDigest") != binding["planDigest"]
+                    or request.get("providerReservationDigest") != binding["providerReservationDigest"]
+                    or sorted(request.get("sourceFindingIds", [])) != binding["sourceFindingIds"]
+                    or not binding["sourceFindingIds"]):
+                raise ValueError("replacement original plan, reservation or findings mismatch")
+            number, head = request.get("replacementPr"), request.get("replacementHeadSha")
+            if type(number) is not int or not 0 < number <= 1_000_000 or not isinstance(head, str) or not _SHA.fullmatch(head):
+                raise ValueError("invalid replacement PR identity")
+            proposal = {**binding, "replacementPr": number, "replacementHeadSha": head}
+            proposal_digest = digest(proposal)
+            receipt_key = batch["planKey"].removesuffix(".json") + "/replacement.json"
+            if self.r2.object_exists(self.cfg.r2_bucket_audits, receipt_key):
+                saved = self.read(receipt_key)
+                if saved.get("proposalDigest") != proposal_digest:
+                    raise ValueError("conflicting replacement already recorded")
+                self._restore_replacements(state, root)
+                self.write(f"{root}/state.json", state)
+                self._publish_progress(state, root)
+                return state
+            if batch.get("status") == "verified" or batch.get("replacementReceipt"):
+                raise ValueError("verified work cannot be replaced again")
+            original_number = batch.get("pullRequest", {}).get("number")
+            if type(original_number) is not int or number == original_number:
+                raise ValueError("replacement must differ from the original implementation")
+            original = self.github("GET", f"/repos/{repository}/pulls/{original_number}")
+            plan = self.read(batch["planKey"])
+            if (original.get("state") != "closed" or original.get("merged") is not False
+                    or original.get("head", {}).get("ref") != batch["branch"]
+                    or original.get("head", {}).get("repo", {}).get("full_name") != repository
+                    or original.get("head", {}).get("sha") != batch["pullRequest"]["headSha"]
+                    or original.get("base", {}).get("ref") != plan["baseBranch"]):
+                raise ValueError("original PR is not the retained closed-unmerged implementation")
+            pr = self.github("GET", f"/repos/{repository}/pulls/{number}")
+            merged_sha = pr.get("merge_commit_sha", "")
+            if (pr.get("merged") is not True or pr.get("head", {}).get("sha") != head
+                    or pr.get("head", {}).get("repo", {}).get("full_name") != repository
+                    or pr.get("base", {}).get("repo", {}).get("full_name") != repository
+                    or pr.get("base", {}).get("ref") != plan["baseBranch"]
+                    or not isinstance(merged_sha, str) or not _SHA.fullmatch(merged_sha)):
+                raise ValueError("replacement is not merged on the exact reviewed repository head")
+            files = self.github("GET", f"/repos/{repository}/pulls/{number}/files?per_page=100")
+            if (not isinstance(files, list) or not 1 <= len(files) < 100
+                    or type(pr.get("changed_files")) is not int or pr["changed_files"] != len(files)):
+                raise ValueError("replacement diff is unavailable or incomplete")
+            actual = {row.get("filename") for row in files}
+            if (None in actual or len(actual) != len(files)
+                    or any(not isinstance(row.get("patch"), str) or not row["patch"].strip()
+                           or row.get("status") not in {"added", "modified"} or row.get("previous_filename")
+                           for row in files)):
+                raise ValueError("replacement requires complete reviewable source diffs")
+            for row in files:
+                lines = row["patch"].splitlines()
+                if (type(row.get("additions")) is not int or type(row.get("deletions")) is not int
+                        or row["additions"] != sum(line.startswith("+") for line in lines)
+                        or row["deletions"] != sum(line.startswith("-") for line in lines)):
+                    raise ValueError("replacement diff patch is truncated or inconsistent")
+            canonical, remapped = set(), False
+            for task in batch["tasks"]:
+                generated, source = website_rendered_header_scope(task) if pipeline == "website" else (False, "")
+                paths = {source} if generated and source else set(task.get("affectedPaths", []))
+                if generated and not source or not paths or any(protected(path) for path in paths):
+                    raise ValueError("replacement canonical scope is ambiguous or protected")
+                if not paths & actual:
+                    raise ValueError("replacement does not address every mapped finding")
+                canonical.update(paths)
+                remapped = remapped or generated
+            regression = plan["regressionTestPath"]
+            if regression not in actual:
+                raise ValueError("original finding regression evidence is missing")
+            supported_tests = {p for p in actual if isinstance(p, str) and p.startswith(("test/", "tests/"))
+                               and ".." not in p.split("/") and "\\" not in p}
+            gate_paths = {f".github/workflows/{_WORKFLOW_FILES[name]}" for name in _REQUIRED[pipeline]}
+            if not actual <= canonical | supported_tests | gate_paths | {regression}:
+                raise ValueError("replacement contains unrelated scope")
+            if (remapped or any(protected(path) for path in actual)) and not self._owner_approved_at_merge(repository, pr):
+                raise ValueError("canonical scope or protected test infrastructure lacks exact-head owner approval")
+            if not self._checks(repository, head, _REQUIRED[pipeline]):
+                raise ValueError("replacement required head checks are not verified")
+            deployment_check = _DEPLOYMENT[pipeline]
+            if not self._checks(repository, merged_sha, {deployment_check}):
+                raise ValueError("replacement merge deployment check is not verified")
+            # A later revision must retain the repaired source and regression
+            # artefacts. CI workflow edits are reviewed/approved at the PR head;
+            # they are not deployed website/content artefacts and do not enlarge
+            # the existing affected-path ancestry check to unrelated CI changes.
+            verification_paths = canonical | supported_tests | {regression}
+            live_sha = self.live_revision(repository, pipeline, merged_sha, verification_paths)
+            if not isinstance(live_sha, str) or not _SHA.fullmatch(live_sha):
+                raise ValueError("replacement deployment does not contain the verified repair")
+            # GitHub re-fetch catches head/scope changes during evidence collection.
+            current = self.github("GET", f"/repos/{repository}/pulls/{number}")
+            if (current.get("head", {}).get("sha") != head or current.get("merge_commit_sha") != merged_sha
+                    or current.get("merged") is not True or current.get("base") != pr.get("base")):
+                raise ValueError("replacement changed during verification")
+            receipt = {"schemaVersion": "audit-remediation-replacement/v1", **proposal,
+                       "proposalDigest": proposal_digest, "originalBatch": json.loads(json.dumps(batch)),
+                       "originalPullRequest": {"number": original_number, "headSha": original["head"]["sha"],
+                                               "state": "closed", "merged": False},
+                       "replacementPullRequest": {"number": number, "headSha": head, "mergeSha": merged_sha,
+                                                  "url": pr.get("html_url")},
+                       "scopeBasis": "governed_canonical_source" if remapped else "original_plan",
+                       "changedPaths": sorted(actual), "verificationPaths": sorted(verification_paths),
+                       "deployedSha": live_sha, "verifiedAt": time.time(),
+                       "verification": {"sourceHeadChecks": sorted(_REQUIRED[pipeline]),
+                                        "productionCheck": deployment_check, "deployedSha": live_sha,
+                                        "regressionTestPath": regression}}
+            if not self.write(receipt_key, receipt, create=True):
+                saved = self.read(receipt_key)
+                if saved.get("proposalDigest") != proposal_digest:
+                    raise ValueError("conflicting replacement won the durable claim")
+            self._restore_replacements(state, root)
+            self.write(f"{root}/state.json", state)
+            self._publish_progress(state, root)
+            return state
+
+    def _restore_replacements(self, state: dict[str, Any], root: str) -> bool:
+        """Recover a receipt/state partial write without repeating provider work."""
+        changed = False
+        for batch in state.get("batches", []):
+            if not batch.get("planKey"):
+                continue
+            key = batch["planKey"].removesuffix(".json") + "/replacement.json"
+            if not self.r2.object_exists(self.cfg.r2_bucket_audits, key):
+                continue
+            receipt = self.read(key)
+            binding = self._replacement_binding(state, batch)
+            proposal = {**binding, "replacementPr": receipt.get("replacementPr"),
+                        "replacementHeadSha": receipt.get("replacementHeadSha")}
+            replacement = receipt.get("replacementPullRequest", {})
+            if (receipt.get("schemaVersion") != "audit-remediation-replacement/v1"
+                    or any(receipt.get(k) != v for k, v in binding.items())
+                    or receipt.get("proposalDigest") != digest(proposal)
+                    or receipt.get("originalPullRequest", {}).get("merged") is not False
+                    or replacement.get("number") != proposal["replacementPr"]
+                    or replacement.get("headSha") != proposal["replacementHeadSha"]
+                    or not _SHA.fullmatch(str(replacement.get("mergeSha") or ""))
+                    or not _SHA.fullmatch(str(receipt.get("deployedSha") or ""))):
+                raise ValueError("durable replacement receipt does not match original work")
+            if batch.get("replacementReceipt") == receipt:
+                continue
+            batch.update({"status": "verified", "resolutionBasis": "verified_replacement",
+                          "replacementReceiptKey": key, "replacementReceipt": receipt,
+                          "mergeSha": receipt["replacementPullRequest"]["mergeSha"],
+                          "verifiedAt": receipt["verifiedAt"], "verification": receipt["verification"]})
+            batch.pop("blocker", None)
+            changed = True
+        if changed:
+            state["updatedAt"] = time.time()
+            state["findingDispositions"] = self._finding_dispositions(state)
+            if all(b.get("status") == "verified" for b in state.get("batches", [])):
+                state["status"] = "attention_required" if state.get("manualReview") else "completed"
+                state["completionBasis"] = (None if state.get("manualReview") else
+                    "verified original or replacement repairs; historical failures preserved")
+        return changed
+
+    @staticmethod
+    def _finding_dispositions(state: dict[str, Any]) -> list[dict[str, Any]]:
+        """Expose every retained row's outcome without reclassifying old findings."""
+        rows = []
+        source = {"auditJsonKey": state["auditJsonKey"], "auditDigest": state["auditDigest"]}
+        for batch in state.get("batches", []):
+            for task in batch["tasks"]:
+                rows.append({**source, "rowDigest": digest(task), "sourceFindingIds": task.get("sourceFindingIds", []),
+                             "batchId": batch["id"], "status": batch["status"],
+                             "resolutionBasis": batch.get("resolutionBasis", "original_plan"),
+                             "evidenceKey": batch.get("replacementReceiptKey") or batch.get("planKey")})
+        for lane, status in (("manualReview", "manual_review_required"), ("futureGuidance", "future_guidance")):
+            for task in state.get(lane, []):
+                rows.append({**source, "rowDigest": digest(task), "sourceFindingIds": task.get("sourceFindingIds", []),
+                             "status": status, "resolutionBasis": "original_classification_retained",
+                             "reason": task.get("remediationBlocker") or
+                             ("Unresolved original review; this replacement does not resolve this row."
+                              if lane == "manualReview" else "Original deferred guidance retained.")})
+        return rows
 
     def _batch(self, state: dict[str, Any], batch: dict[str, Any], root: str) -> None:
         repository, pipeline = state["repository"], state["pipeline"]
@@ -370,6 +642,7 @@ class AuditRemediation:
                 "runId": state["runId"], "repository": state["repository"], "auditJsonKey": state["auditJsonKey"],
                 "completedAt": time.time(), "batches": state["batches"], "manualReview": [],
                 "futureGuidance": state.get("futureGuidance", []), "completionBasis": state.get("completionBasis"),
+                "findingDispositions": state.get("findingDispositions", []),
             }, create=True)
         key = f"{self.cfg.rms_report_prefix}/{state['pipeline']}/{state['runId']}/report.json"
         try:

@@ -49,7 +49,11 @@ class EvidenceTests(unittest.TestCase):
             schema = json.loads(
                 (SCRIPT.parent.parent / "schemas" / "lifecycle-evidence.schema.json").read_text()
             )
-            self.assertEqual(set(row), set(schema["required"]))
+            self.assertTrue(set(schema["required"]).issubset(row))
+            self.assertTrue(set(row).issubset(schema["properties"]))
+            self.assertEqual(row["schema_version"], 2)
+            self.assertEqual(row["maintenance_events"], [])
+            self.assertFalse(row["maintenance_collection"]["complete"])
 
     def test_invalid_sha_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:
