@@ -167,6 +167,48 @@ receipt. An older reader may ignore additive fields; it must not erase them or
 relabel the original PR as merged. Forward repair is the preferred response to a
 new evidence-validation defect.
 
+#### Fixed Website #222 to #226 runtime operation
+
+The deployment watch's optional `replacement_action` is `none` by default.
+Only an explicit manual dispatch may select `inspect` or `verify`. Ordinary
+main CI recovery and scheduled/native deployment checks must leave it at `none`.
+The runtime module `repo_mgmt.website_replacement_operation` fixes the retained
+7 December run, MUX-001 batch, original plan/reservation digests and replacement
+#226 reviewed head in code. It accepts no URL, repository, run, proposal, command,
+callback, credential or model override.
+
+After its normal exact-main deployment attestation, the workflow resolves one
+healthy instance using the authenticated provider's deployment/service filter.
+It executes the fixed module with the attested source SHA and the resolved
+instance, regional deployment and service IDs. The module requires all four to
+match the provider's resident `KOYEB_GIT_SHA`, `KOYEB_INSTANCE_ID`,
+`KOYEB_REGIONAL_DEPLOYMENT_ID` and `KOYEB_SERVICE_ID` before reading the API key.
+Koyeb documents these variables in its [runtime environment contract](https://www.koyeb.com/docs/build-and-deploy/environment-variables);
+`KOYEB_GIT_SHA` is available for GitHub deployments. Missing identity fails closed;
+never set these variables in an exec command to manufacture a match.
+
+The fixed invocation inside the selected instance is:
+
+```text
+python -m repo_mgmt.website_replacement_operation inspect|verify EXPECTED_SHA INSTANCE_ID REGIONAL_DEPLOYMENT_ID SERVICE_ID
+```
+
+`inspect` reads the existing authenticated status. That status may restore the
+projection of an already persisted replacement receipt; it does not acquire
+source evidence or dispatch repair work. `verify` first checks that status, then
+submits the fixed proposal only when its receipt is absent. It uses the resident
+`RMS_API_KEY` solely against the local API, with redirects and environment proxies
+disabled. A lost response causes one status read, never another POST in the same
+invocation. A subsequent explicit invocation reuses a recorded receipt.
+
+Output includes only the runtime binding and bounded factual outcome. Success
+must still report `auditStatus: attention_required`, `auditComplete: false` and
+all 152 retained manual-review rows. The original PR remains closed and unmerged;
+the output identifies #226 as its separately verified replacement. A changed
+identity/disposition, unavailable evidence, mismatched runtime, or ambiguous
+write holds the operation. Keep the evidence and inspect the same run; do not
+reset its provider reservation or infer that the complete audit has passed.
+
 ### Kilo missing-outcome contract boundary
 
 The current production router calls a configured Kilo **webhook trigger**. HTTP

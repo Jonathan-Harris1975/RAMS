@@ -36,6 +36,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test suppressed-push main recovery
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_recover_main_ci.py'
+      - name: Test verified runtime instance selection
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_select_verified_koyeb_instance.py'
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
