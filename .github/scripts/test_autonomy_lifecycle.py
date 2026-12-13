@@ -959,6 +959,12 @@ class RoutineDependencyAdmissionTests(unittest.TestCase):
         self.assertFalse(requirements_update(old, new + "extra==1.0.0\n"))
         with self.assertRaises(ValueError):
             requirements_update(old, new + "--index-url https://example.com\n")
+        for bogus in ("latest", "banana"):
+            with self.assertRaises(ValueError):
+                requirements_update(old, new.replace("1.3.0", bogus))
+        self.assertTrue(requirements_update(
+            "example==2.9.0.post0\nother==1.2.3\n",
+            "example==2.9.0.post0\nother==1.3.0\n"))
 
     def test_python_direct_inputs_must_match_resulting_locks(self):
         from routine_dependency_admission import requirements_match_lock
@@ -1033,7 +1039,7 @@ class RoutineDependencyAdmissionTests(unittest.TestCase):
         evidence[f"{prefix}/pulls/1"]["labels"].append({"name": "autonomy:human-hold"})
         self.assertFalse(verified_routine_dependency_update(pr, paths, evidence.__getitem__, repo, "main"))
 
-    def test_resulting_python_lock_must_cover_direct_input_for_rams_and_website(self):
+    def test_resulting_python_lock_must_cover_direct_input_for_rams_hive_and_website(self):
         import base64
         import hashlib
         from routine_dependency_admission import verified_routine_dependency_update
@@ -1086,7 +1092,7 @@ class RoutineDependencyAdmissionTests(unittest.TestCase):
                 evidence[f"/repos/{repo}/git/trees/{root}?recursive=1"] = {"tree": entries}
             return repo, paths, evidence
 
-        for repository in ("RAMS", "jonathan-harris-website"):
+        for repository in ("RAMS", "HIVE", "jonathan-harris-website"):
             repo, paths, evidence = scenario(repository)
             self.assertTrue(verified_routine_dependency_update(
                 evidence[f"/repos/{repo}/pulls/4"], paths, evidence.__getitem__, repo, "main"))

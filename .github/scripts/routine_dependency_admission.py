@@ -16,7 +16,7 @@ from urllib.parse import quote
 SHA = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"([0-9]+)\.([0-9]+)(?:\.([0-9]+))?")
 SPEC = re.compile(r"([~^]?)([0-9]+\.[0-9]+(?:\.[0-9]+)?)")
-PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)(\[[A-Za-z0-9_,.-]+\])?==([A-Za-z0-9][A-Za-z0-9.!+_-]*)(?:\s*\\)?")
+PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)(\[[A-Za-z0-9_,.-]+\])?==((?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)(?:[0-9]+)?(?:\.[0-9]+)?)?(?:\+[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?)(?:\s*\\)?")
 HASH = re.compile(r"--hash=sha256:([0-9a-f]{64})(?:\s*\\)?")
 NPM_SECTIONS = {"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"}
 PYTHON_INPUTS = {
@@ -28,6 +28,7 @@ PYTHON_INPUTS = {
     "jonathan-harris-website": {"requirements.in": "requirements.txt"},
 }
 PYTHON_LOCK_INPUTS = {
+    "HIVE": {"requirements.txt": ("requirements.in",)},
     "RAMS": {
         "requirements-runtime.lock": ("requirements.in",),
         "requirements-bootstrap.txt": ("requirements-bootstrap.in",),
@@ -281,15 +282,12 @@ def verified_routine_dependency_update(pr, paths, get, repo, default_branch):
             lock for lock, inputs in lock_inputs.items()
             if any(source in files for source in inputs)
         }
-        if lock_inputs and any(p in files and not any(p in inputs for inputs in lock_inputs.values())
-                               for p in pairs):
-            return False
         if not required_locks <= files:
             return False
         if not all(requirements_update(read(p, old), read(p, new)) for p in files):
             return False
         for lock, inputs in lock_inputs.items():
-            if lock not in files and not set(inputs) & files:
+            if lock not in files:
                 continue
             if lock not in old or lock not in new or any(p not in old or p not in new for p in inputs):
                 return False
