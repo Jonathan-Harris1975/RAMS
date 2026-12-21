@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import unittest
 import urllib.error
 from unittest.mock import patch
@@ -25,7 +26,8 @@ class OpsNotifyHTTPErrorTests(unittest.TestCase):
                         "ops_notify._clean",
                         side_effect=["https://ops.example/events", test_token],
                     ),
-                    patch("ops_notify.urllib.request.urlopen", side_effect=error),
+                    patch("ops_notify._open", side_effect=error),
+                    patch("ops_notify.time.sleep"),
                     contextlib.redirect_stderr(io.StringIO()) as stderr,
                 ):
                     self.assertFalse(
@@ -44,16 +46,20 @@ class OpsNotifyHTTPErrorTests(unittest.TestCase):
 class OpsNotifyCliExitTests(unittest.TestCase):
     def _run_main(self, *, delivered=None, error=None, missing=False):
         argv = ["ops_notify", "--service", "test", "--event-type", "test",
-                "--title", "test", "--summary", "test"]
+                "--title", "test", "--summary", "test", "--event-id", "explicit-test-event"]
         clean = ["", ""] if missing else ["https://ops.example/events", "test-token"]
         with patch.object(ops_notify.sys, "argv", argv), \
                 patch("ops_notify._clean", side_effect=clean), \
-                patch("ops_notify.urllib.request.urlopen", return_value=delivered, side_effect=error):
+                patch("ops_notify._open", return_value=delivered, side_effect=error), \
+                patch("ops_notify.time.sleep"):
             return ops_notify.main()
 
     def test_cli_successful_delivery_exits_zero(self):
         class Response:
             status = 202
+            def read(self, _limit):
+                return json.dumps({"ok": True, "accepted": True, "persisted": True,
+                    "event": {"event_id": "explicit-test-event"}}).encode()
             def __enter__(self):
                 return self
             def __exit__(self, *_args):
@@ -70,6 +76,35 @@ class OpsNotifyCliExitTests(unittest.TestCase):
     def test_cli_missing_configuration_exits_nonzero(self):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self._run_main(missing=True), 1)
+
+
+class OpsNotifyReceiptTests(unittest.TestCase):
+    def test_receipt_must_match_exact_persisted_event(self):
+        from unittest.mock import MagicMock
+        for receipt in (
+            {"ok": True, "accepted": True, "persisted": False, "event": {"event_id": "test-event"}},
+            {"ok": True, "accepted": True, "persisted": True, "event": {"event_id": "other"}},
+            {},
+        ):
+            response = MagicMock()
+            response.status = 202
+            response.read.return_value = json.dumps(receipt).encode()
+            self.assertFalse(ops_notify._persisted_receipt(response, "test-event"))
+
+    def test_transient_failure_retries_same_request_until_persisted(self):
+        from unittest.mock import MagicMock
+        response = MagicMock()
+        response.__enter__.return_value.status = 202
+        response.__enter__.return_value.read.return_value = json.dumps({
+            "ok": True, "accepted": True, "persisted": True,
+            "event": {"event_id": "stable-event"}}).encode()
+        error = urllib.error.HTTPError("https://ops.example/events", 503, "hidden", {}, None)
+        with (patch("ops_notify._clean", side_effect=["https://ops.example/events", "unit-value"]),
+              patch("ops_notify._open", side_effect=[error, response]) as request,
+              patch("ops_notify.time.sleep")):
+            self.assertTrue(ops_notify.send_event({"event_id": "stable-event"}))
+        self.assertEqual(request.call_count, 2)
+        self.assertIs(request.call_args_list[0].args[0], request.call_args_list[1].args[0])
 
 
 if __name__ == "__main__":

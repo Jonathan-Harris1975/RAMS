@@ -1,0 +1,40 @@
+name: Operational alert durable receipt probe
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/ops-delivery-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ops-delivery-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check out protected source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify durable receipt for a non-incident informational event
+        env:
+          OPS_ALERT_WEBHOOK_URL: ${{ secrets.OPS_ALERT_WEBHOOK_URL || vars.OPS_ALERT_WEBHOOK_URL || 'https://hive.jonathan-harris.online/v1/ops/events' }}
+          OPS_ALERT_WEBHOOK_TOKEN: ${{ secrets.OPS_ALERT_WEBHOOK_TOKEN || secrets.OPS_EVENT_INGEST_TOKEN }}
+        run: >-
+          python scripts/ops_notify.py
+          --service RAMS
+          --source github_actions
+          --event-type ops_delivery_probe
+          --severity info
+          --event-id "ops-delivery-probe:RAMS:${GITHUB_SHA}"
+          --release-id "${GITHUB_SHA}"
+          --title "RAMS operational alert delivery probe"
+          --summary "Synthetic informational acceptance check; not a production failure or repair request."
