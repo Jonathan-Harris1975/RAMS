@@ -110,6 +110,14 @@ def test_router_retains_bound_dispatch_context_and_fences_uncertain_outcome(monk
         raise AssertionError(path)
     accepted = MagicMock()
     accepted.__enter__.return_value.status = 202
+    request_id = "12345678-1234-4abc-8abc-123456789abc"
+    accepted.__enter__.return_value.read.return_value = json.dumps(
+        {"success": True, "data": {"requestId": request_id}}).encode()
+    assert router._capture_provider_request_id(accepted.__enter__.return_value) == request_id
+    for invalid in (b"", b"{", b"x" * 16385, b'{"success":true,"data":{"requestId":"not-a-uuid"}}',
+                    b'{"success":false,"data":{"requestId":"12345678-1234-4abc-8abc-123456789abc"}}'):
+        assert router._capture_provider_request_id(Mock(read=Mock(return_value=invalid))) is None
+    assert router._capture_provider_request_id(Mock(read=Mock(side_effect=OSError("failed")))) is None
     def provider(*args, **kwargs):
         events.append("provider")
         if failure == "lost_provider_response":
@@ -156,5 +164,7 @@ def test_router_retains_bound_dispatch_context_and_fences_uncertain_outcome(monk
         assert events == ["reserved_before_dispatch", "reservation", "provider", "accepted", "acknowledgement"]
         assert records[1]["dispatch"] == context
         assert records[1]["reservation_comment_id"] == 9
+        assert records[1]["provider_capture_request_id"] == request_id
+        assert records[1]["provider_capture_state"] == "captured_request_identity_only"
     if comments:
         assert context["maintenance_origin"] in comments[0]["body"]
