@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import http.client
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
+import urllib.parse
 from datetime import UTC, datetime
 from typing import Any
 
@@ -20,11 +23,50 @@ def _clean(name: str) -> str:
     return value
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open(request, timeout):
+    return urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout)
+
+
+def _persisted_receipt(response, event_id: str) -> bool:
+    if not 200 <= response.status < 300:
+        return False
+    raw = response.read(32769)
+    if not isinstance(raw, bytes) or len(raw) > 32768:
+        return False
+    try:
+        receipt = json.loads(raw)
+    except (ValueError, TypeError):
+        return False
+    return (isinstance(receipt, dict) and receipt.get("ok") is True
+            and receipt.get("accepted") is True and receipt.get("persisted") is True
+            and isinstance(receipt.get("event"), dict)
+            and receipt["event"].get("event_id") == event_id)
+
+
 def send_event(event: dict[str, Any]) -> bool:
     url = _clean("OPS_ALERT_WEBHOOK_URL")
     token = _clean("OPS_ALERT_WEBHOOK_TOKEN")
     if not url or not token:
         print("Operational alert webhook is not configured; skipping.")
+        return False
+    try:
+        target = urllib.parse.urlsplit(url)
+        if target.scheme != "https" or not target.hostname or target.username or target.password:
+            raise ValueError("Invalid webhook configuration")
+        timeout = float(os.getenv("OPS_ALERT_TIMEOUT_SECONDS", "8"))
+        if not 0 < timeout <= 8:
+            raise ValueError("Invalid timeout")
+    except ValueError:
+        print("Operational alert webhook configuration is invalid.", file=sys.stderr)
+        return False
+    event_id = event.get("event_id")
+    if not isinstance(event_id, str) or not event_id or len(event_id) > 160 or event_id != " ".join(event_id.split()):
+        print("Operational event requires a stable event ID.", file=sys.stderr)
         return False
     payload = {
         "environment": "production",
@@ -41,17 +83,24 @@ def send_event(event: dict[str, Any]) -> bool:
             "User-Agent": "HIVE-ecosystem-deployment-watcher/1.0",
         },
     )
-    try:
-        with urllib.request.urlopen(request, timeout=float(os.getenv("OPS_ALERT_TIMEOUT_SECONDS", "8"))) as response:
-            ok = 200 <= response.status < 300
-            print(f"Operational event delivery status: {response.status}")
-            return ok
-    except urllib.error.HTTPError as exc:
-        print(f"Operational event delivery failed: HTTP {exc.code}", file=sys.stderr)
-        return False
-    except (urllib.error.URLError, TimeoutError) as exc:
-        print(f"Operational event delivery failed: {exc.__class__.__name__}", file=sys.stderr)
-        return False
+    failure = "unverified durable receipt"
+    for attempt in range(3):
+        try:
+            with _open(request, timeout) as response:
+                if _persisted_receipt(response, event_id):
+                    print(f"Operational event durably persisted: {event_id}")
+                    return True
+                failure = "unverified durable receipt"
+        except urllib.error.HTTPError as exc:
+            failure = f"HTTP {exc.code}"
+            if exc.code not in (408, 429) and not 500 <= exc.code < 600:
+                break
+        except (OSError, http.client.HTTPException) as exc:
+            failure = exc.__class__.__name__
+        if attempt < 2:
+            time.sleep(attempt + 1)
+    print(f"Operational event delivery failed: {failure}", file=sys.stderr)
+    return False
 
 
 def main() -> int:
