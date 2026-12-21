@@ -123,3 +123,11 @@ def test_manual_production_watch_is_restricted_to_main_branch() -> None:
     assert "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'" in text
     assert "github.event.workflow_run.conclusion == 'success'" in text
     assert "github.event.workflow_run.head_repository.full_name == github.repository" in text
+
+
+def test_ci_and_deployment_alerts_use_existing_central_configuration() -> None:
+    ci = (WORKFLOW_PATH.parent / "ci.yml").read_text(encoding="utf-8")
+    for body in (_step(ci, "Send redacted HIVE operational event"),
+                 _step(_workflow(), "Watch production deployment")):
+        assert "secrets.OPS_ALERT_WEBHOOK_URL || vars.OPS_ALERT_WEBHOOK_URL || 'https://hive.jonathan-harris.online/v1/ops/events'" in body
+        assert "secrets.OPS_ALERT_WEBHOOK_TOKEN || secrets.OPS_EVENT_INGEST_TOKEN" in body
