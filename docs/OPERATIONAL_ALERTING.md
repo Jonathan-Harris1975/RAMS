@@ -40,6 +40,8 @@ OPS_ALERT_WEBHOOK_URL
 OPS_ALERT_WEBHOOK_TOKEN
 ```
 
+GitHub Actions uses the explicitly configured alert URL (secret or repository variable), falling back to the existing central HIVE Ops endpoint. The token resolves from `OPS_ALERT_WEBHOOK_TOKEN` or the documented `OPS_EVENT_INGEST_TOKEN` alias; neither credential is printed or created by the workflows. If both token bindings are absent, delivery remains unverified.
+
 CI failures and failed paid-production deployments are sent to HIVE-UI Ops independently of provider email. Event delivery is bounded, redacted and non-blocking.
 
 `KOYEB_TOKEN` and `KOYEB_SERVICE` are mandatory for the automatic `main` production watcher. If either is absent, the workflow lists only the missing variable name and exits non-zero; it cannot skip to a green result. The triggering source SHA must still be the current default-branch head. The bounded watch must then observe that exact SHA, a healthy deployment, an immutable deployment ID and image digest before `deployment-attestation.json` is written and retained for 90 days. Stale, partial, timed-out or unhealthy observations remain failed incidents with run, SHA and deployment correlation; they do not authorize automatic rollback. The separate OIDC readiness workflow is a GitHub token/claim smoke test, not proof of provider trust or ecosystem-wide federation.
