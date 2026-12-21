@@ -38,7 +38,9 @@ RUN set -eux; \
 
 # Debian publishes the fixed source before all architecture binaries. Build the
 # signed Debian security source for this image's architecture; do not suppress
-# the six HIGH findings in libexpat1 2.5.0-1+deb12u3.
+# the six HIGH findings in libexpat1 2.5.0-1+deb12u3. Keep the minimum
+# security version fixed but resolve the newest signed source so retiring an
+# old security source does not permanently break otherwise healthy rebuilds.
 FROM python:3.14.8-slim-bookworm@sha256:44e000a07b48bef1517a2b14adc93c17af728ca98858b5e24c6e1b18de1b2ef2 AS expat-security
 WORKDIR /security-build
 # hadolint ignore=DL3008,DL3009
@@ -46,8 +48,15 @@ RUN printf '%s\n' 'deb-src [signed-by=/usr/share/keyrings/debian-archive-keyring
     && apt-get update \
     && apt-get install -y --no-install-recommends build-essential dpkg-dev \
     && apt-get build-dep -y --no-install-recommends expat \
-    && apt-get source --compile expat=2.5.0-1+deb12u5 \
-    && test "$(dpkg-deb --field libexpat1_*.deb Version)" = '2.5.0-1+deb12u5'
+    && versions="$(apt-cache showsrc expat | awk '$1 == "Version:" {print $2}')" \
+    && selected='' \
+    && for candidate in $versions; do \
+        if dpkg --compare-versions "$candidate" ge '2.5.0-1+deb12u5' && \
+            { [ -z "$selected" ] || dpkg --compare-versions "$candidate" gt "$selected"; }; then selected="$candidate"; fi; \
+    done \
+    && test -n "$selected" \
+    && apt-get source --compile "expat=$selected" \
+    && test "$(dpkg-deb --field libexpat1_*.deb Version)" = "$selected"
 
 FROM python:3.14.8-slim-bookworm@sha256:44e000a07b48bef1517a2b14adc93c17af728ca98858b5e24c6e1b18de1b2ef2 AS builder
 
@@ -90,8 +99,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=expat-security /security-build/libexpat1_*.deb /tmp/libexpat1-security.deb
-RUN dpkg -i /tmp/libexpat1-security.deb \
-    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libexpat1)" ge '2.5.0-1+deb12u5' \
+RUN set -e; \
+    built="$(dpkg-deb --field /tmp/libexpat1-security.deb Version)"; \
+    installed="$(dpkg-query -W -f='${Version}' libexpat1 2>/dev/null || true)"; \
+    if [ -z "$installed" ] || dpkg --compare-versions "$built" gt "$installed"; then dpkg -i /tmp/libexpat1-security.deb; fi; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libexpat1)" ge '2.5.0-1+deb12u5' \
     && rm /tmp/libexpat1-security.deb
 
 # Bring in Node.js 24.x and npm without relying on distro packages that may lag
