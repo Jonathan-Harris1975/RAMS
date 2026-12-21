@@ -233,10 +233,12 @@ and `workflowRun`.
 
 Consequently, `reconcile_provider_task()` remains a trusted-runtime helper, with
 no guessed production adapter. `provider_task_identity` and `provider_account`
-are explicitly unknown in dispatch context. Activation needs the existing
-provider to expose a supported stable trigger-execution identity, its account
-scope, authenticated terminal-state readback/callback, and a supported means of
-correlating a response lost after acceptance. Any eventual failed/cancelled state
+are explicitly unknown in dispatch context. The accepted receipt can preserve a validated webhook acknowledgement UUID as
+`provider_capture_request_id`; this is not an authenticated account-scoped task
+identity or terminal state. Missing or malformed acknowledgement bodies do not
+undo observed HTTP acceptance. Activation still needs a supported account-scoped
+execution mapping, authenticated terminal-state readback/callback, and a supported
+means of correlating a response lost after acceptance. Any eventual failed/cancelled state
 must establish that the original task can no longer write the authorised branch.
 Provider completion must then link an authorised repaired head to the original
 dispatch before normal checks, protected merge and release verification can close

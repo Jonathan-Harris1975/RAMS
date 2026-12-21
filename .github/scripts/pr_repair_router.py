@@ -46,6 +46,28 @@ def api(method: str, path: str, payload: dict | None = None):
         return json.loads(raw) if raw else None
 
 
+def _capture_provider_request_id(response) -> str | None:
+    """Capture only the documented acceptance UUID, never terminal evidence."""
+    try:
+        raw = response.read(16385)
+        if not isinstance(raw, bytes) or len(raw) > 16384:
+            return None
+        envelope = json.loads(raw)
+        if not isinstance(envelope, dict) or envelope.get("success") is not True:
+            return None
+        data = envelope.get("data")
+        request_id = data.get("requestId") if isinstance(data, dict) else None
+        if isinstance(request_id, str) and re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", request_id
+        ):
+            return request_id
+    except Exception:
+        # A body read failure cannot undo the already observed HTTP acceptance.
+        # Do not log provider response contents or create a retry opportunity.
+        return None
+    return None
+
+
 def all_pages(path: str) -> list[dict]:
     items: list[dict] = []
     for page in range(1, 11):
@@ -589,6 +611,7 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
         with urllib.request.urlopen(request, timeout=30) as response:
             if response.status not in (200, 201, 202, 204):
                 raise RuntimeError(f"Kilo trigger returned HTTP {response.status}")
+            provider_request_id = _capture_provider_request_id(response)
     except urllib.error.HTTPError as exc:
         durable_rejection_recorded = orchestrator is None
         if 400 <= exc.code < 500 and exc.code not in (408, 409) and orchestrator is not None:
@@ -646,7 +669,10 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
                 record={"outcome": "accepted", "attempt_key": _identity.attempt_key,
                         "owner": owner, "pr_number": number, "kind": kind,
                         "source_sha": sha, "provider": "kilo", "dispatch": dispatch_context,
-                        "reservation_comment_id": reservation_id},
+                        "reservation_comment_id": reservation_id,
+                        "provider_capture_request_id": provider_request_id,
+                        "provider_capture_state": ("captured_request_identity_only" if provider_request_id
+                                                   else "unavailable")},
             )
             handoff_recorded = True
         except Exception:
