@@ -11,27 +11,54 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # 11.19.1 still bundles brace-expansion 5.0.9 and undici 6.28.0, which carry
 # fixable HIGH advisories, so overlay the patched releases without leaving the
 # major ranges npm already declares (minimatch -> brace-expansion ^5,
-# node-gyp -> undici ^6). Tar 8 has a different stream API; migrate the pinned
-# npm call sites explicitly. The verify_npm_archive_runtime.sh smoke test
+# node-gyp -> undici ^6; make-fetch-happen -> http-cache-semantics ^4.1.1).
+# http-cache-semantics 4.3.0 addresses CVE-2026-93750. The npm runtime step
+# overlays every copy (hoisted or nested) and asserts the version
+# make-fetch-happen resolves, not just the root. Tar 8 has a different
+# stream API; migrate the pinned
+# npm call sites explicitly. All replacement tarballs are fetched before the
+# tar overlay because npm pack still uses the old tar API until the migration
+# patch runs. The verify_npm_archive_runtime.sh smoke test
 # exercises the npm pack and local-tgz install path only; it does not validate
 # every patched call site.
 COPY scripts/migrate_npm_tar8.mjs scripts/verify_npm_archive_runtime.sh /tmp/npm-runtime/
 RUN set -eux; \
     npm install --global --no-audit --no-fund npm@11.19.1; \
     test "$(npm --version)" = '11.19.1'; \
-    npm_root="$(npm root -g)/npm/node_modules"; \
-    for spec in 'brace-expansion@5.0.12' 'undici@6.29.1' 'tar@8.1.0'; do \
+    work="$(mktemp -d)"; \
+    for spec in 'brace-expansion@5.0.12' 'undici@6.29.1' 'tar@8.1.0' 'http-cache-semantics@4.3.0'; do \
         pkg="${spec%@*}"; \
-        work="$(mktemp -d)"; \
-        npm pack --silent --pack-destination "$work" "$spec" >/dev/null; \
-        tar -xzf "$work"/*.tgz -C "$work"; \
-        rm -rf "${npm_root:?}/${pkg:?}"; \
-        mv "$work/package" "$npm_root/$pkg"; \
-        rm -rf "${work:?}"; \
+        version="${spec##*@}"; \
+        mkdir -p "$work/$pkg"; \
+        npm pack --silent --pack-destination "$work/$pkg" "$spec" >/dev/null; \
+        tar -xzf "$work/$pkg/${pkg}-${version}.tgz" -C "$work/$pkg"; \
     done; \
+    npm_root="$(npm root -g)/npm/node_modules"; \
+    for pkg in brace-expansion undici tar; do \
+        rm -rf "${npm_root:?}/${pkg:?}"; \
+        mv "$work/$pkg/package" "$npm_root/$pkg"; \
+    done; \
+    found=0; \
+    while IFS= read -r copy; do \
+        found=1; \
+        rm -rf "${copy:?}"; \
+        cp -a "$work/http-cache-semantics/package" "$copy"; \
+    done < <(find "$npm_root" \( -type d -o -type l \) -name 'http-cache-semantics' -print); \
+    if [ "$found" -eq 0 ]; then \
+        mv "$work/http-cache-semantics/package" "$npm_root/http-cache-semantics"; \
+        found=1; \
+    fi; \
+    rm -rf "$work"; \
+    test "$found" = '1'; \
+    while IFS= read -r copy; do \
+        test "$(node -p "require('$copy/package.json').version")" = '4.3.0'; \
+    done < <(find "$npm_root" \( -type d -o -type l \) -name 'http-cache-semantics' -print); \
+    consumer_dir="$(node -e "process.stdout.write(require('path').dirname(require.resolve('http-cache-semantics', { paths: ['$npm_root/make-fetch-happen'] })))")"; \
+    test "$(node -p "require('$consumer_dir/package.json').version")" = '4.3.0'; \
     test "$(node -p "require('$npm_root/brace-expansion/package.json').version")" = '5.0.12'; \
     test "$(node -p "require('$npm_root/undici/package.json').version")" = '6.29.1'; \
-    node -e "require('$npm_root/brace-expansion'); require('$npm_root/undici')"; \
+    test "$(node -p "require('$npm_root/tar/package.json').version")" = '8.1.0'; \
+    node -e "require('$npm_root/brace-expansion'); require('$npm_root/undici'); require('$consumer_dir')"; \
     node /tmp/npm-runtime/migrate_npm_tar8.mjs "${npm_root%/node_modules}"; \
     npm --version | grep -Fx '11.19.1'; \
     bash /tmp/npm-runtime/verify_npm_archive_runtime.sh

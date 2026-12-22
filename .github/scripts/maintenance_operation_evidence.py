@@ -6,12 +6,15 @@ labels and workflow_dispatch alone never establish unattended execution.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import base64
 import json
 import os
 import re
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,6 +23,9 @@ PREFIX = "<!-- maintenance-classification-v1:"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 INVENTORY_PAGE_SIZE = 20
 INVENTORY_MAX_PAGES = 20  # Keep the existing maximum of 400 PRs.
+CHECK_NAMES = ("Trusted autonomy admission", "ci-gate")
+CHECK_PAGE_SIZE = 100
+CHECK_MAX_PAGES = 2
 
 
 def repair_origin_receipt(pr, kind):
@@ -201,6 +207,47 @@ def operation_event(pr, checks, record, *, observed_at, source):
     return event
 
 
+def collect_check_history(read, sha):
+    """Fetch only the check runs the evidence event consumes.
+
+    ``filter=all`` keeps exact-PR receipts when another PR shares the head.
+    Querying every check on the commit wastes the collector's read budget on
+    unrelated checks and can exhaust the shared deadline before the inventory
+    is complete.  The check-name filter keeps the same exact-PR semantics
+    while limiting each PR to the two consumed checks.
+    """
+    rows = []
+    seen = set()
+    for name in CHECK_NAMES:
+        name_rows = []
+        expected = None
+        for page in range(1, CHECK_MAX_PAGES + 1):
+            path = (f"/commits/{sha}/check-runs?check_name={urllib.parse.quote(name, safe='')}"
+                    f"&filter=all&per_page={CHECK_PAGE_SIZE}&page={page}")
+            result = read(path)
+            batch = result.get("check_runs") if isinstance(result, dict) else None
+            count = result.get("total_count") if isinstance(result, dict) else None
+            if (type(count) is not int or count < 0 or count > CHECK_PAGE_SIZE * CHECK_MAX_PAGES
+                    or not isinstance(batch, list) or len(batch) > CHECK_PAGE_SIZE
+                    or (expected is not None and count != expected)):
+                raise ValueError("incomplete_maintenance_checks")
+            expected = count
+            for row in batch:
+                ident = row.get("id") if isinstance(row, dict) else None
+                if type(ident) is not int or ident in seen:
+                    raise ValueError("incomplete_maintenance_checks")
+                seen.add(ident)
+                name_rows.append(row)
+            if len(name_rows) == expected:
+                break
+            if len(name_rows) > expected or len(batch) < CHECK_PAGE_SIZE:
+                raise ValueError("incomplete_maintenance_checks")
+        else:
+            raise ValueError("incomplete_maintenance_checks")
+        rows.extend(name_rows)
+    return rows
+
+
 def collect_maintenance_operations(record, read=None):
     """Bounded updated-PR inventory; partial inventory is explicitly incomplete."""
     now = datetime.now(timezone.utc)
@@ -237,12 +284,14 @@ def collect_maintenance_operations(record, read=None):
             if len(body) > 2_000_000:
                 raise ValueError("maintenance_payload_limit")
             return json.loads(body)
+    stage = "inventory"
     try:
         complete = False
         seen = set()
         for page in range(1, INVENTORY_MAX_PAGES + 1):
             # PR bodies and metadata can make 100-row responses exceed the
             # existing 2 MB transport bound before any PR is observed.
+            stage = "inventory"
             rows = read(f"/pulls?state=all&sort=updated&direction=desc&per_page={INVENTORY_PAGE_SIZE}&page={page}")
             if not isinstance(rows, list):
                 raise ValueError("maintenance_inventory_unavailable")
@@ -257,16 +306,23 @@ def collect_maintenance_operations(record, read=None):
                 if type(number) is not int or number in seen:
                     raise ValueError("moving_maintenance_inventory")
                 seen.add(number)
+                stage = "pull_request"
                 pr = read(f"/pulls/{number}")
                 sha = pr.get("head", {}).get("sha")
-                checks = read(f"/commits/{sha}/check-runs?filter=latest&per_page=100")
-                check_rows = checks.get("check_runs")
-                if not isinstance(check_rows, list) or checks.get("total_count") != len(check_rows):
-                    raise ValueError("incomplete_maintenance_checks")
+                stage = "checks"
+                check_rows = collect_check_history(read, sha)
                 # The immutable observation is not a reservation and does not dispatch work.
                 event = operation_event(pr, check_rows, record, observed_at=observed, source=source)
-                record["maintenance_events"].append(event)
-                collect_operation_attribution(pr, read, event)
+                # Attribution mutates the event before its digest is recalculated.
+                # Keep the original, valid observation if a downstream read fails.
+                stage = "attribution"
+                attributed = copy.deepcopy(event)
+                try:
+                    collect_operation_attribution(pr, read, attributed)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    record["maintenance_events"].append(event)
+                    raise
+                record["maintenance_events"].append(attributed)
             if complete or len(rows) < INVENTORY_PAGE_SIZE:
                 complete = True
                 break
@@ -278,4 +334,7 @@ def collect_maintenance_operations(record, read=None):
                         "incomplete_maintenance_checks", "moving_maintenance_inventory",
                         "operation_comment_inventory_incomplete", "operation_comment_inventory_unavailable"}
         reason = str(exc) if isinstance(exc, ValueError) and str(exc) in safe_reasons else "maintenance_inventory_incomplete"
+        if isinstance(exc, urllib.error.HTTPError) and type(exc.code) is int and 400 <= exc.code <= 599:
+            # Report only a bounded stage and HTTP status, never provider error text or URLs.
+            reason = f"maintenance_github_http_{exc.code}_{stage}"
         record["maintenance_collection"]["reason"] = reason
