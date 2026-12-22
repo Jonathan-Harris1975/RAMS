@@ -244,7 +244,7 @@ Provider completion must then link an authorised repaired head to the original
 dispatch before normal checks, protected merge and release verification can close
 the maintenance operation.
 
-The current sweep keeps accepted/uncertain reservations fenced. At six hours (or
+The main-branch carrier workflow also fences every trusted reservation for the same failed source revision and workflow, regardless of GitHub rerun ID. Only definitive HTTP 4xx rejections (excluding 408 and 409) permit one bounded second attempt. Historic retryable markers, timeouts, redirects, connection failures, HTTP 5xx and accepted handoffs are not proof that no task exists; they suppress automatic redispatch. The current sweep keeps accepted/uncertain reservations fenced. At six hours (or
 when reservation age is unavailable), it annotates the existing trusted GitHub
 reservation with one durable reconciliation escalation; duplicate sweeps and a
 lost PATCH acknowledgement reuse that comment. Two definitive rejected attempts
