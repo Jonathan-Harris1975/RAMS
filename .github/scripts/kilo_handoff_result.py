@@ -16,7 +16,7 @@ def classify_status(value: str) -> dict[str, str]:
     code = int(status)
     if 200 <= code < 300:
         return {"state": "accepted", "guidance": "Kilo accepted the handoff."}
-    if 400 <= code < 500:
+    if 400 <= code < 500 and code not in (408, 409):
         return {
             "state": f"rejected-http-{status}",
             "guidance": (
@@ -25,17 +25,12 @@ def classify_status(value: str) -> dict[str, str]:
                 "Do not expose or copy the secret URL."
             ),
         }
-    if status == "000" or 500 <= code < 600:
-        return {
-            "state": f"retryable-http-{status}",
-            "guidance": (
-                "Handoff transport/provider failure. Verify the run and Kilo service state "
-                "before one bounded retry; the pending incident remains correlated to this run."
-            ),
-        }
     return {
-        "state": f"retryable-http-{status}",
-        "guidance": "Unexpected redirect or response; owner must inspect the endpoint before one bounded retry.",
+        "state": f"uncertain-http-{status}",
+        "guidance": (
+            "Delivery may already have been accepted; owner must inspect the original request. "
+            "No automatic redispatch is permitted without affirmative terminal evidence."
+        ),
     }
 
 
