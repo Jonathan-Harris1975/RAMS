@@ -40,9 +40,9 @@ RUN set -eux; \
     done; \
     found=0; \
     while IFS= read -r copy; do \
-        found=1
-        rm -rf "${copy:?}"
-        cp -a "$work/http-cache-semantics/package" "$copy"
+        found=1; \
+        rm -rf "${copy:?}"; \
+        cp -a "$work/http-cache-semantics/package" "$copy"; \
     done < <(find "$npm_root" \( -type d -o -type l \) -name 'http-cache-semantics' -print); \
     if [ "$found" -eq 0 ]; then \
         mv "$work/http-cache-semantics/package" "$npm_root/http-cache-semantics"; \
@@ -51,7 +51,7 @@ RUN set -eux; \
     rm -rf "$work"; \
     test "$found" = '1'; \
     while IFS= read -r copy; do \
-        test "$(node -p "require('$copy/package.json').version")" = '4.3.0'
+        test "$(node -p "require('$copy/package.json').version")" = '4.3.0'; \
     done < <(find "$npm_root" \( -type d -o -type l \) -name 'http-cache-semantics' -print); \
     consumer_dir="$(node -e "process.stdout.write(require('path').dirname(require.resolve('http-cache-semantics', { paths: ['$npm_root/make-fetch-happen'] })))")"; \
     test "$(node -p "require('$consumer_dir/package.json').version")" = '4.3.0'; \
