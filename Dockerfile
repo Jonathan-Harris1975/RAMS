@@ -34,6 +34,22 @@ RUN set -eux; \
     test "$(node -p "require('$npm_root/brace-expansion/package.json').version")" = '5.0.12'; \
     test "$(node -p "require('$npm_root/undici/package.json').version")" = '6.29.1'; \
     test "$(node -p "require('$npm_root/http-cache-semantics/package.json').version")" = '4.3.0'; \
+    mfh="$npm_root/make-fetch-happen"; \
+    if [ -d "$mfh" ]; then \
+      nested="$mfh/node_modules/http-cache-semantics"; \
+      if [ -d "$nested" ]; then \
+        if [ "$(node -p "require('$nested/package.json').version")" != '4.3.0' ]; then \
+          work="$(mktemp -d)"; \
+          npm pack --silent --pack-destination "$work" 'http-cache-semantics@4.3.0' >/dev/null; \
+          rm -rf "$nested"; \
+          tar -xzf "$work"/*.tgz -C "$work"; \
+          mv "$work/package" "$nested"; \
+          rm -rf "${work:?}"; \
+          test "$(node -p "require('$nested/package.json').version")" = '4.3.0'; \
+        fi; \
+      fi; \
+      node -e "const path=require('path');const r=require.resolve('http-cache-semantics',{paths:['$mfh']});const v=require(path.dirname(r)+'/package.json').version;if(v!=='4.3.0')throw new Error('unpatched http-cache-semantics via make-fetch-happen:'+v);require(r)"; \
+    fi; \
     node -e "require('$npm_root/brace-expansion'); require('$npm_root/undici'); require('$npm_root/http-cache-semantics')"; \
     node /tmp/npm-runtime/migrate_npm_tar8.mjs "${npm_root%/node_modules}"; \
     npm --version | grep -Fx '11.19.1'; \

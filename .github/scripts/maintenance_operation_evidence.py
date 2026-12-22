@@ -17,11 +17,18 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 PREFIX = "<!-- maintenance-classification-v1:"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 INVENTORY_PAGE_SIZE = 20
 INVENTORY_MAX_PAGES = 20  # Keep the existing maximum of 400 PRs.
+
+# The operation event consumes exactly two checks: "Trusted autonomy admission"
+# for classification and "ci-gate" for the CI result. Scope check-history
+# queries to those names instead of paginating every check on a shared head.
+CHECK_HISTORY_CHECK_NAMES = ("Trusted autonomy admission", "ci-gate")
+CHECK_HISTORY_MAX_PAGES = 5  # Bounded pages per consumed check.
 
 
 def repair_origin_receipt(pr, kind):
@@ -207,32 +214,38 @@ def collect_check_history(read, sha):
     """Keep exact-PR receipts even when another PR shares the same head.
 
     GitHub's latest filter can collapse check names across distinct PRs.
-    Observe a bounded, stable history and fail closed on truncation.
+    Query only the two checks the event consumes with filter=all, bound the
+    pages per check, and fail closed on truncation of either consumed check.
     """
     rows = []
     seen = set()
-    total = None
     page_size = 20
-    for page in range(1, 21):
-        result = read(f"/commits/{sha}/check-runs?filter=all&per_page={page_size}&page={page}")
-        batch = result.get("check_runs") if isinstance(result, dict) else None
-        count = result.get("total_count") if isinstance(result, dict) else None
-        if (type(count) is not int or count < 0 or count > 400
-                or not isinstance(batch, list) or len(batch) > page_size
-                or (total is not None and count != total)):
-            raise ValueError("incomplete_maintenance_checks")
-        total = count
-        for row in batch:
-            ident = row.get("id") if isinstance(row, dict) else None
-            if type(ident) is not int or ident in seen:
+    for check_name in CHECK_HISTORY_CHECK_NAMES:
+        total = None
+        observed = 0
+        for page in range(1, CHECK_HISTORY_MAX_PAGES + 1):
+            result = read(f"/commits/{sha}/check-runs?check_name={quote(check_name, safe='')}&filter=all&per_page={page_size}&page={page}")
+            batch = result.get("check_runs") if isinstance(result, dict) else None
+            count = result.get("total_count") if isinstance(result, dict) else None
+            if (type(count) is not int or count < 0 or count > 400
+                    or not isinstance(batch, list) or len(batch) > page_size
+                    or (total is not None and count != total)):
                 raise ValueError("incomplete_maintenance_checks")
-            seen.add(ident)
-            rows.append(row)
-        if len(rows) == total:
-            return rows
-        if len(rows) > total or len(batch) < page_size:
+            total = count
+            for row in batch:
+                ident = row.get("id") if isinstance(row, dict) else None
+                if type(ident) is not int or ident in seen:
+                    raise ValueError("incomplete_maintenance_checks")
+                seen.add(ident)
+                rows.append(row)
+            observed += len(batch)
+            if observed == total:
+                break
+            if len(batch) < page_size:
+                raise ValueError("incomplete_maintenance_checks")
+        else:
             raise ValueError("incomplete_maintenance_checks")
-    raise ValueError("incomplete_maintenance_checks")
+    return rows
 
 
 def collect_maintenance_operations(record, read=None):

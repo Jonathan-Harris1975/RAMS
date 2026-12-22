@@ -172,11 +172,15 @@ class MaintenanceEvidenceTests(unittest.TestCase):
         def read(path):
             calls.append(path)
             self.assertIn("filter=all", path)
+            self.assertIn("check_name=", path)
             if path.endswith("page=1"):
                 return {"total_count": 22, "check_runs": first_page}
             return {"total_count": 22, "check_runs": checks}
         history = collect_check_history(read, "a" * 40)
-        self.assertEqual(len(calls), 2)
+        # One paginated history per consumed check, each with filter=all.
+        self.assertEqual(len(calls), 4)
+        check_names_in_calls = {path.split("check_name=")[1].split("&")[0] for path in calls}
+        self.assertEqual(check_names_in_calls, {"Trusted%20autonomy%20admission", "ci-gate"})
         value = operation_event(pr, history, record, observed_at=pr["created_at"], source={})
         self.assertEqual(value["classification"]["eligibility"], "eligible")
         self.assertTrue(value["checks"]["verified"])
