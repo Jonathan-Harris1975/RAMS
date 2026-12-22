@@ -14,21 +14,18 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote
 
 PREFIX = "<!-- maintenance-classification-v1:"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 INVENTORY_PAGE_SIZE = 20
 INVENTORY_MAX_PAGES = 20  # Keep the existing maximum of 400 PRs.
-
-# The operation event consumes exactly two checks: "Trusted autonomy admission"
-# for classification and "ci-gate" for the CI result. Scope check-history
-# queries to those names instead of paginating every check on a shared head.
-CHECK_HISTORY_CHECK_NAMES = ("Trusted autonomy admission", "ci-gate")
-CHECK_HISTORY_MAX_PAGES = 5  # Bounded pages per consumed check.
+CHECK_NAMES = ("Trusted autonomy admission", "ci-gate")
+CHECK_PAGE_SIZE = 100
+CHECK_MAX_PAGES = 2
 
 
 def repair_origin_receipt(pr, kind):
@@ -211,40 +208,43 @@ def operation_event(pr, checks, record, *, observed_at, source):
 
 
 def collect_check_history(read, sha):
-    """Keep exact-PR receipts even when another PR shares the same head.
+    """Fetch only the check runs the evidence event consumes.
 
-    GitHub's latest filter can collapse check names across distinct PRs.
-    Query only the two checks the event consumes with filter=all, bound the
-    pages per check, and fail closed on truncation of either consumed check.
+    ``filter=all`` keeps exact-PR receipts when another PR shares the head.
+    Querying every check on the commit wastes the collector's read budget on
+    unrelated checks and can exhaust the shared deadline before the inventory
+    is complete.  The check-name filter keeps the same exact-PR semantics
+    while limiting each PR to the two consumed checks.
     """
     rows = []
     seen = set()
-    page_size = 20
-    for check_name in CHECK_HISTORY_CHECK_NAMES:
-        total = None
-        observed = 0
-        for page in range(1, CHECK_HISTORY_MAX_PAGES + 1):
-            result = read(f"/commits/{sha}/check-runs?check_name={quote(check_name, safe='')}&filter=all&per_page={page_size}&page={page}")
+    for name in CHECK_NAMES:
+        name_rows = []
+        expected = None
+        for page in range(1, CHECK_MAX_PAGES + 1):
+            path = (f"/commits/{sha}/check-runs?check_name={urllib.parse.quote(name, safe='')}"
+                    f"&filter=all&per_page={CHECK_PAGE_SIZE}&page={page}")
+            result = read(path)
             batch = result.get("check_runs") if isinstance(result, dict) else None
             count = result.get("total_count") if isinstance(result, dict) else None
-            if (type(count) is not int or count < 0 or count > 400
-                    or not isinstance(batch, list) or len(batch) > page_size
-                    or (total is not None and count != total)):
+            if (type(count) is not int or count < 0 or count > CHECK_PAGE_SIZE * CHECK_MAX_PAGES
+                    or not isinstance(batch, list) or len(batch) > CHECK_PAGE_SIZE
+                    or (expected is not None and count != expected)):
                 raise ValueError("incomplete_maintenance_checks")
-            total = count
+            expected = count
             for row in batch:
                 ident = row.get("id") if isinstance(row, dict) else None
                 if type(ident) is not int or ident in seen:
                     raise ValueError("incomplete_maintenance_checks")
                 seen.add(ident)
-                rows.append(row)
-            observed += len(batch)
-            if observed == total:
+                name_rows.append(row)
+            if len(name_rows) == expected:
                 break
-            if len(batch) < page_size:
+            if len(name_rows) > expected or len(batch) < CHECK_PAGE_SIZE:
                 raise ValueError("incomplete_maintenance_checks")
         else:
             raise ValueError("incomplete_maintenance_checks")
+        rows.extend(name_rows)
     return rows
 
 

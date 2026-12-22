@@ -3,6 +3,7 @@ import copy
 import json
 import unittest
 import urllib.error
+import urllib.parse
 from datetime import datetime, timezone
 
 from maintenance_operation_evidence import collect_maintenance_operations, collect_operation_attribution, operation_event, digest, collect_check_history
@@ -27,6 +28,15 @@ class MaintenanceEvidenceTests(unittest.TestCase):
         record = {"repository": "HIVE", "repository_slug": slug, "head_sha": "c" * 40,
                   "deployed_sha": "c" * 40, "deployment_status": "pass", "deployment_verified": True, "completed_at": now}
         return now, pr, checks, record
+
+    def check_read(self, checks):
+        def read(path):
+            if "/check-runs?" not in path:
+                raise AssertionError(path)
+            name = urllib.parse.unquote(path.split("check_name=", 1)[1].split("&", 1)[0])
+            selected = [row for row in checks if row.get("name") == name]
+            return {"total_count": len(selected), "check_runs": selected}
+        return read
 
     def test_bot_and_dispatch_do_not_invent_autonomy(self):
         now, pr, checks, record = self.fixture()
@@ -80,6 +90,8 @@ class MaintenanceEvidenceTests(unittest.TestCase):
                 return [pr]
             if path == "/pulls/42":
                 return pr
+            if "/check-runs?" in path:
+                return self.check_read(checks)(path)
             return {"total_count": len(checks), "check_runs": checks}
         collect_maintenance_operations(record, read=read)
         self.assertTrue(record["maintenance_collection"]["complete"])
@@ -141,7 +153,7 @@ class MaintenanceEvidenceTests(unittest.TestCase):
             if path == "/pulls/42":
                 return pr
             if "/check-runs?" in path:
-                return {"total_count": len(checks), "check_runs": checks}
+                return self.check_read(checks)(path)
             if "/comments?" in path:
                 return comments
             raise urllib.error.HTTPError("https://example.invalid/private", 403, "secret-sentinel", {}, None)
@@ -167,34 +179,64 @@ class MaintenanceEvidenceTests(unittest.TestCase):
     def test_check_history_preserves_exact_pr_receipt(self):
         _, pr, checks, record = self.fixture()
         other = {**checks[0], "id": 30, "external_id": "trusted-autonomy-admission:99:" + "a" * 40}
-        first_page = [other] + [{"id": n} for n in range(10, 29)]
         calls = []
         def read(path):
             calls.append(path)
             self.assertIn("filter=all", path)
             self.assertIn("check_name=", path)
-            if path.endswith("page=1"):
-                return {"total_count": 22, "check_runs": first_page}
-            return {"total_count": 22, "check_runs": checks}
+            if "check_name=Trusted%20autonomy%20admission" in path:
+                return {"total_count": 2, "check_runs": [other, checks[0]]}
+            if "check_name=ci-gate" in path:
+                return {"total_count": 1, "check_runs": [checks[1]]}
+            self.fail(f"unexpected check query: {path}")
         history = collect_check_history(read, "a" * 40)
-        # One paginated history per consumed check, each with filter=all.
-        self.assertEqual(len(calls), 4)
-        check_names_in_calls = {path.split("check_name=")[1].split("&")[0] for path in calls}
-        self.assertEqual(check_names_in_calls, {"Trusted%20autonomy%20admission", "ci-gate"})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual({row["id"] for row in history}, {1, 2, 30})
         value = operation_event(pr, history, record, observed_at=pr["created_at"], source={})
         self.assertEqual(value["classification"]["eligibility"], "eligible")
         self.assertTrue(value["checks"]["verified"])
 
+    def test_check_history_pages_within_consumed_check(self):
+        _, _, _, _ = self.fixture()
+        calls = []
+        def read(path):
+            calls.append(path)
+            self.assertIn("filter=all", path)
+            self.assertIn("check_name=", path)
+            if "check_name=Trusted%20autonomy%20admission" in path:
+                page = int(path.rsplit("page=", 1)[1])
+                if page == 1:
+                    return {"total_count": 150, "check_runs": [{"id": n} for n in range(1000, 1100)]}
+                return {"total_count": 150, "check_runs": [{"id": n} for n in range(1100, 1150)]}
+            if "check_name=ci-gate" in path:
+                return {"total_count": 1, "check_runs": [{"id": 2, "name": "ci-gate"}]}
+            self.fail(f"unexpected check query: {path}")
+        history = collect_check_history(read, "a" * 40)
+        self.assertEqual(len(history), 151)
+        self.assertEqual(len([path for path in calls if "page=2" in path]), 1)
+
     def test_check_history_fails_closed_on_moving_or_truncated_pages(self):
-        first = [{"id": n} for n in range(1, 21)]
-        for second in ({"total_count": 22, "check_runs": [{"id": 21}]},
-                       {"total_count": 21, "check_runs": [{"id": 21}]},
-                       {"total_count": 22, "check_runs": [{"id": 20}, {"id": 21}]}):
-            replies = iter([{"total_count": 22, "check_runs": first}, second])
+        first = [{"id": n} for n in range(1, 101)]
+        for second in (
+            {"total_count": 150, "check_runs": [{"id": 101}]},
+            {"total_count": 101, "check_runs": [{"id": 101}]},
+            {"total_count": 150, "check_runs": [{"id": 100}, {"id": 101}]},
+        ):
+            replies = iter([
+                {"total_count": 150, "check_runs": first},
+                second,
+                {"total_count": 1, "check_runs": [{"id": 2, "name": "ci-gate"}]},
+            ])
             with self.assertRaisesRegex(ValueError, "incomplete_maintenance_checks"):
                 collect_check_history(lambda _: next(replies), "a" * 40)
+        replies = iter([
+            {"total_count": 201, "check_runs": first},
+            {"total_count": 201, "check_runs": [{"id": n} for n in range(101, 201)]},
+        ])
         with self.assertRaisesRegex(ValueError, "incomplete_maintenance_checks"):
-            collect_check_history(lambda _: {"total_count": 401, "check_runs": first}, "a" * 40)
+            collect_check_history(lambda _: next(replies), "a" * 40)
+        with self.assertRaisesRegex(ValueError, "incomplete_maintenance_checks"):
+            collect_check_history(lambda _: {"total_count": 201, "check_runs": []}, "a" * 40)
 
 
 if __name__ == "__main__":
