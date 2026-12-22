@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 from kilo_webhook_url import valid_kilo_webhook_url
 from kilo_failure_classifier import repairable_failed_steps
-from maintenance_operation_evidence import repair_origin_receipt
+from maintenance_operation_evidence import repair_origin_receipt, provider_capture_marker
 
 REPO = os.environ["GITHUB_REPOSITORY"]
 TOKEN = os.environ["GH_TOKEN"]
@@ -612,6 +612,7 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
             if response.status not in (200, 201, 202, 204):
                 raise RuntimeError(f"Kilo trigger returned HTTP {response.status}")
             provider_request_id = _capture_provider_request_id(response)
+            origin_suffix += provider_capture_marker(provider_request_id)
     except urllib.error.HTTPError as exc:
         durable_rejection_recorded = orchestrator is None
         if 400 <= exc.code < 500 and exc.code not in (408, 409) and orchestrator is not None:
