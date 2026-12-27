@@ -36,6 +36,7 @@ jobs:
           EXPECTED_RECOVERY_SHA: ${{ inputs.expected_deployment_sha }}
           SELECTED_MAIN_SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
           set -euo pipefail
           [[ "$EXPECTED_RECOVERY_SHA" =~ ^[a-f0-9]{40}$ ]]
