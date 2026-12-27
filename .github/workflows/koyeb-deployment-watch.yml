@@ -6,6 +6,10 @@ on:
     types: [completed]
   workflow_dispatch:
     inputs:
+      expected_deployment_sha:
+        description: Exact main SHA for bounded autonomous verification
+        required: false
+        type: string
       replacement_action:
         description: Inspect or verify only the mandated website PR replacement against the exact verified runtime
         type: choice
@@ -26,6 +30,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Reject superseded autonomous verification
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_deployment_sha != '' }}
+        env:
+          EXPECTED_RECOVERY_SHA: ${{ inputs.expected_deployment_sha }}
+          SELECTED_MAIN_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_RECOVERY_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$EXPECTED_RECOVERY_SHA" = "$SELECTED_MAIN_SHA"
+          current_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          test "$EXPECTED_RECOVERY_SHA" = "$current_sha"
       - name: Resolve Koyeb service from Environment or repository
         env:
           KOYEB_SERVICE_REPOSITORY: ${{ vars.KOYEB_SERVICE || '' }}
@@ -186,3 +203,4 @@ jobs:
             deployment-attestation.json
           if-no-files-found: warn
           retention-days: 90
+
