@@ -218,6 +218,7 @@ def validate_claim(artifact, sha, workflows, kind, *, current=False):
             or str(receipt.get("workflow_run_attempt")) != str(run.get("run_attempt"))
             or not isinstance(requests, list) or not requests or any(not isinstance(item, str) for item in requests)
             or len(set(requests)) != len(requests)
+            or any(item not in allowed_requests(workflows, kind) for item in requests)
             or (kind == "deployment_chain" and (REPO not in DOWNSTREAM_WORKFLOWS or requests != [workflows[0]]))
             or receipt.get("attempts") != [] or receipt.get("release_verified") is not False):
         raise RecoveryHold("Prior recovery receipt has missing or incompatible exact-revision claims")
