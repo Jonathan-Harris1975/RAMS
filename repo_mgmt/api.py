@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path as FilePath
 from collections.abc import AsyncIterator
 from typing import Annotated, Any, Literal
+from uuid import uuid4
 
 import httpx
 from fastapi import BackgroundTasks, Body, FastAPI, Header, Path, Request
@@ -40,6 +41,7 @@ from repo_mgmt.config import (
 )
 from repo_mgmt.git_manager import GitManager
 from repo_mgmt import lifecycle
+from repo_mgmt.power_gate import PowerGate
 from repo_mgmt.model_defaults import restore_pinned_model_defaults
 from repo_mgmt.model_router import ModelRouter
 from repo_mgmt.ops_alerts import send_operational_event
@@ -159,6 +161,7 @@ _r2_last_failure_at: str | None = None
 _r2_check_count = 0
 _r2_monitor_task: asyncio.Task[None] | None = None
 _audit_pending_count = 0
+_POWER_BOOT_ID = uuid4().hex
 _bootstrap_attempted: bool = False
 _bootstrap_results: list[BootstrapResult] = []
 
@@ -835,7 +838,7 @@ def _claim_live_operation(
                               "failureClass": type(exc).__name__}) from exc
 
 
-def _record_live_operation_result(operation: dict[str, Any], report: Any) -> None:
+def _record_live_operation_result(operation: dict[str, Any], report: Any) -> bool:
     """Persist a terminal receipt only after the exact run report can be read back."""
     cfg, r2 = _get_cfg(), _get_r2()
     if cfg is None or r2 is None:
@@ -865,6 +868,54 @@ def _record_live_operation_result(operation: dict[str, Any], report: Any) -> Non
                                      json.dumps(result, sort_keys=True).encode())
     if created is not True:
         raise R2Error("Terminal receipt was not confirmed; the claim remains non-replayable")
+    return result["terminalResult"] != "unknown"
+
+
+def _power_gate(cfg: Settings) -> PowerGate | None:
+    if not cfg.rms_power_drain_enabled:
+        return None
+    r2 = _get_r2()
+    if r2 is None or not process_local_idempotency_safe(cfg):
+        raise R2Error("Power gate requires verified single-worker storage")
+    return PowerGate(cfg, r2)
+
+
+def _begin_power_work(cfg: Settings) -> tuple[PowerGate, str] | None:
+    gate = _power_gate(cfg)
+    if gate is None:
+        return None
+    token = uuid4().hex
+    if not gate.acquire("work", token, _POWER_BOOT_ID):
+        raise AdmissionError(503, "power-gate-busy", {"retryable": True})
+    return gate, token
+
+
+def _finish_power_work(work: tuple[PowerGate, str] | None) -> None:
+    if work is not None:
+        gate, token = work
+        try:
+            if not gate.release("work", token, _POWER_BOOT_ID):
+                raise R2Error("Power gate owner mismatch")
+        except R2Error:
+            # Never remove a gate after an uncertain release.
+            logger.error("RAMS power gate release unconfirmed; reconcile before power-down")
+
+
+def _guarded_remediation_call(cfg: Settings, action: Any) -> Any:
+    """The worker thread owns its fence until all synchronous work settles."""
+    work = _begin_power_work(cfg)
+    try:
+        result = action()
+    except ValueError:
+        # Deterministic validation failure, no unconfirmed network mutation.
+        _finish_power_work(work)
+        raise
+    except Exception:
+        if work is not None:
+            logger.error("RAMS remediation outcome uncertain; retaining power gate")
+        raise
+    _finish_power_work(work)
+    return result
 
 
 async def _run_pipeline_bg(
@@ -873,11 +924,13 @@ async def _run_pipeline_bg(
     run_id: str,
     audit_json_key: str | None = None,
     operation: dict[str, Any] | None = None,
+    power_work: tuple[PowerGate, str] | None = None,
 ) -> None:
     """Await a pipeline run and clear global eMicro admission state safely."""
     global _active_pipeline, _active_run_id, _audit_pending_count
     _running[pipeline_id] = True
     report = None
+    settled = True
     try:
         pipeline = _get_pipeline(pipeline_id)
         if pipeline is None:
@@ -896,15 +949,23 @@ async def _run_pipeline_bg(
             report.summary,
             report.error,
         )
+    except asyncio.CancelledError:
+        settled = False
+        raise
     except Exception:
+        settled = dry_run
         logger.exception("api: unhandled error in pipeline %r", pipeline_id)
     finally:
         if operation is not None:
             try:
-                await asyncio.to_thread(_record_live_operation_result, operation, report)
+                receipt_confirmed = await asyncio.to_thread(_record_live_operation_result, operation, report)
+                settled = settled and receipt_confirmed
             except Exception:
+                settled = False
                 logger.error("api: terminal receipt unconfirmed operation=%s runId=%s; replay remains blocked",
                              operation["operationId"], run_id)
+        if settled and (dry_run or report is not None):
+            await asyncio.to_thread(_finish_power_work, power_work)
         with _admission_lock:
             if not dry_run and pipeline_id in {"website", "content"}:
                 _audit_pending_count = -1  # fresh durable sweep must certify idle before power-down
@@ -1058,6 +1119,28 @@ async def readiness(
     if auth_error is not None:
         return auth_error
     payload = _readiness_payload()
+    cfg = _get_cfg()
+    if cfg is not None and cfg.rms_power_drain_enabled:
+        try:
+            gate = _power_gate(cfg)
+            assert gate is not None
+            current, _ = await asyncio.to_thread(gate.read)
+            open_for_work = current["state"] == "idle" or (
+                current["state"] == "work" and current.get("bootId") == _POWER_BOOT_ID
+            )
+            payload["powerGate"] = {"state": current["state"], "currentBoot": open_for_work}
+            if not open_for_work:
+                payload["status"] = "degraded"
+        except (R2Error, ValueError):
+            payload["powerGate"] = {"state": "unverified", "currentBoot": False}
+            payload["status"] = "degraded"
+        admission = payload.get("admission")
+        power_state = payload.get("powerGate")
+        if isinstance(admission, dict) and isinstance(power_state, dict):
+            admission["acceptingRuns"] = (
+                payload["status"] == "ready" and admission.get("acceptingRuns") is True
+                and power_state.get("state") == "idle"
+            )
     status_code = 200 if payload.get("status") == "ready" else 503
     return JSONResponse(status_code=status_code, content=payload)
 
@@ -1072,6 +1155,84 @@ async def get_lifecycle(
     if auth_error is not None:
         return auth_error
     return JSONResponse(status_code=200, content=lifecycle.snapshot())
+
+
+def _power_auth_error(authorization: str | None) -> JSONResponse | None:
+    cfg = _get_cfg()
+    expected = _usable_secret(cfg.rms_power_api_key) if cfg is not None else None
+    ordinary = _usable_secret(cfg.rms_api_key) if cfg is not None else None
+    if not expected or len(expected) < 32 or expected == ordinary:
+        return JSONResponse(status_code=503, content={"error": "dedicated-power-auth-unavailable"})
+    token = authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else ""
+    if not hmac.compare_digest(token, expected):
+        return JSONResponse(status_code=401, content={"error": "unauthorized"})
+    return None
+
+
+class PowerDrainRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["acquire", "release"]
+    token: str = Field(pattern=r"^[a-f0-9]{32}$")
+    bootId: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+@app.get("/admin/lifecycle/power-gate")
+async def power_gate_status(request: Request, authorization: Annotated[str | None, Header()] = None) -> JSONResponse:
+    auth_error = _power_auth_error(authorization)
+    if auth_error is not None:
+        return auth_error
+    cfg = _get_cfg()
+    if cfg is None or not cfg.rms_power_drain_enabled:
+        return JSONResponse(status_code=409, content={"error": "power-gate-disabled"})
+    try:
+        gate = _power_gate(cfg)
+        assert gate is not None
+        current, _ = await asyncio.to_thread(gate.read)
+        return JSONResponse(status_code=200, content={**current, "currentBootId": _POWER_BOOT_ID,
+            "dependenciesReady": _readiness_payload()["status"] == "ready" and not _shutting_down})
+    except (R2Error, ValueError):
+        return JSONResponse(status_code=503, content={"error": "power-gate-unavailable"})
+
+
+@app.post("/admin/lifecycle/power-gate")
+async def power_gate_change(request: Request, body: PowerDrainRequest,
+                            authorization: Annotated[str | None, Header()] = None) -> JSONResponse:
+    auth_error = _power_auth_error(authorization)
+    if auth_error is not None:
+        return auth_error
+    cfg = _get_cfg()
+    if cfg is None or not cfg.rms_power_drain_enabled:
+        return JSONResponse(status_code=409, content={"error": "power-gate-disabled"})
+    if body.bootId != _POWER_BOOT_ID:
+        return JSONResponse(status_code=409, content={"error": "power-gate-boot-changed"})
+
+    def change() -> JSONResponse:
+        try:
+            gate = _power_gate(cfg)
+            assert gate is not None
+            if body.action == "release":
+                if not gate.release("drain", body.token, _POWER_BOOT_ID):
+                    return JSONResponse(status_code=409, content={"error": "power-gate-owner-mismatch"})
+                return JSONResponse(status_code=200, content={"released": True, "currentBootId": _POWER_BOOT_ID})
+            if _shutting_down or lifecycle.is_in_maintenance() or _readiness_payload()["status"] != "ready":
+                return JSONResponse(status_code=409, content={"safe": False, "reason": "not-ready"})
+            if not gate.acquire("drain", body.token, _POWER_BOOT_ID):
+                return JSONResponse(status_code=409, content={"safe": False, "reason": "work-in-flight"})
+            # CAS excludes every writer, including the repair sweep and status correction.
+            # Certify durable idle under that fence, never from a cached /livez response.
+            active = gate.r2.list_objects(gate.bucket,
+                f"{cfg.rms_report_prefix}/remediation/active/", max_keys=1)
+            if active:
+                if not gate.release("drain", body.token, _POWER_BOOT_ID):
+                    raise R2Error("Drain release not confirmed")
+                return JSONResponse(status_code=409, content={"safe": False, "reason": "durable-remediation-active"})
+            return JSONResponse(status_code=200, content={"safe": True, "token": body.token,
+                                                          "currentBootId": _POWER_BOOT_ID})
+        except (R2Error, ValueError):
+            # Marker might have committed; retain until exact owner reconciles.
+            return JSONResponse(status_code=503, content={"safe": False, "error": "power-gate-unverified"})
+
+    return await asyncio.to_thread(change)
 
 
 class MaintenanceRequest(BaseModel):
@@ -1089,10 +1250,11 @@ async def set_maintenance(
     auth_error = _auth_error_response(authorization, request)
     if auth_error is not None:
         return auth_error
-    if request_body.on:
-        snapshot = lifecycle.enter_maintenance(reason=request_body.reason or "operator-requested")
-    else:
-        snapshot = lifecycle.exit_maintenance(reason=request_body.reason or "operator-cleared")
+    with _admission_lock:
+        if request_body.on:
+            snapshot = lifecycle.enter_maintenance(reason=request_body.reason or "operator-requested")
+        else:
+            snapshot = lifecycle.exit_maintenance(reason=request_body.reason or "operator-cleared")
     return JSONResponse(status_code=200, content=snapshot)
 
 
@@ -1613,9 +1775,17 @@ async def _audit_remediation_loop(cfg: Settings) -> None:
         try:
             r2 = _get_r2()
             if r2 is not None:
-                _audit_pending_count = await asyncio.to_thread(AuditRemediation(cfg, r2).sweep)
+                if cfg.rms_power_drain_enabled and not await asyncio.to_thread(
+                    r2.list_objects, cfg.r2_bucket_audits,
+                    f"{cfg.rms_report_prefix}/remediation/active/", max_keys=1
+                ):
+                    _audit_pending_count = 0  # read-only; actual drain recertifies under CAS
+                else:
+                    _audit_pending_count = await asyncio.to_thread(_guarded_remediation_call, cfg, AuditRemediation(cfg, r2).sweep)
         except asyncio.CancelledError:
             raise
+        except AdmissionError:
+            _audit_pending_count = -1  # another writer or a drain owns the durable gate
         except Exception:
             _audit_pending_count = -1
             logger.exception("audit remediation reconciliation failed; durable work remains unresolved")
@@ -1636,7 +1806,15 @@ async def audit_remediation_status(
     if cfg is None or r2 is None:
         return JSONResponse(status_code=503, content={"error": "remediation storage unavailable"})
     try:
-        state = await asyncio.to_thread(AuditRemediation(cfg, r2).status, pipeline_id, run_id)
+        service = AuditRemediation(cfg, r2)
+        if cfg.rms_power_drain_enabled:
+            # A not-yet-created status is an ordinary poll, not a writer failure.
+            await asyncio.to_thread(service.read, f"{cfg.rms_report_prefix}/remediation/{pipeline_id}/{run_id}/state.json")
+        try:
+            state = await asyncio.to_thread(_guarded_remediation_call, cfg, lambda: service.status(pipeline_id, run_id))
+        except AdmissionError:
+            # Status can normally repair old projections. Under a held gate only read.
+            state = await asyncio.to_thread(service.read, f"{cfg.rms_report_prefix}/remediation/{pipeline_id}/{run_id}/state.json")
     except (R2Error, ValueError):
         try:
             report = await asyncio.to_thread(AuditRemediation(cfg, r2).read,
@@ -1667,8 +1845,10 @@ async def audit_remediation_replacement(
     if not cfg.live_write_permitted or not process_local_idempotency_safe(cfg):
         return JSONResponse(status_code=409, content={"error": "governed single-worker live writes are required"})
     try:
-        state = await asyncio.to_thread(AuditRemediation(cfg, r2).replace,
-                                        pipeline_id, run_id, proposal.model_dump())
+        state = await asyncio.to_thread(_guarded_remediation_call, cfg,
+            lambda: AuditRemediation(cfg, r2).replace(pipeline_id, run_id, proposal.model_dump()))
+    except AdmissionError:
+        return JSONResponse(status_code=503, content={"error": "power-gate-busy"})
     except ValueError:
         # Validation also parses external evidence. Its exception text can
         # contain upstream or storage details and is not a public API contract.
@@ -1820,6 +2000,8 @@ async def trigger_run(
             },
         )
     with _admission_lock:
+        if lifecycle.is_in_maintenance():
+            return JSONResponse(status_code=503, content={"error": "service-in-maintenance"})
         if requested_dry_run and idem_key and idem_key in _idempotency:
             saved_pipeline, saved_run_id, saved_dry_run = _idempotency[idem_key]
             if saved_pipeline != typed_pipeline_id or not saved_dry_run:
@@ -1868,7 +2050,10 @@ async def trigger_run(
 
     operation: dict[str, Any] | None = None
     replay: JSONResponse | None = None
+    power_work = None
+    claim_started = False
     try:
+        power_work = await asyncio.to_thread(_begin_power_work, cfg)
         dry_run = await asyncio.to_thread(
             _admit_request, typed_pipeline_id, body.dry_run
         )
@@ -1878,10 +2063,13 @@ async def trigger_run(
                 if _active_run_id == run_id:
                     _active_run_id = unique_run_id
             run_id = unique_run_id
+            claim_started = True
             operation, replay = await asyncio.to_thread(
                 _claim_live_operation, typed_pipeline_id, run_id, operation_key, audit_json_key
             )
     except AdmissionError as exc:
+        if not claim_started or (exc.status_code in {409, 422} and exc.details.get("state") != "UNKNOWN"):
+            await asyncio.to_thread(_finish_power_work, power_work)
         with _admission_lock:
             _running[typed_pipeline_id] = False
             if _active_run_id == run_id:
@@ -1892,6 +2080,8 @@ async def trigger_run(
             content={"error": exc.error, **exc.details},
         )
     except Exception:
+        if not claim_started:
+            await asyncio.to_thread(_finish_power_work, power_work)
         with _admission_lock:
             _running[typed_pipeline_id] = False
             if _active_run_id == run_id:
@@ -1901,6 +2091,7 @@ async def trigger_run(
         return JSONResponse(status_code=503, content={"error": "admission failed"})
 
     if replay is not None:
+        await asyncio.to_thread(_finish_power_work, power_work)
         with _admission_lock:
             _running[typed_pipeline_id] = False
             if _active_run_id == run_id:
@@ -1912,7 +2103,8 @@ async def trigger_run(
         _remember_idempotency(idem_key, (typed_pipeline_id, run_id, dry_run), cfg)
     background_tasks.add_task(
         _run_pipeline_bg, typed_pipeline_id, dry_run, run_id, audit_json_key,
-        **({"operation": operation} if operation is not None else {}),
+        operation=operation,
+        power_work=power_work,
     )
 
     return JSONResponse(

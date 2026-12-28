@@ -988,3 +988,58 @@ def test_audit_operation_receipt_recovers_from_exact_registered_state(monkeypatc
         client.close()
     assert not storage.put_object.called
     assert storage.put_object_if_absent.call_count == 2
+
+
+def test_power_drain_fences_all_writer_paths_and_survives_boot(monkeypatch, repo_dirs):
+    from tests.test_power_gate import FakeGateStorage
+    monkeypatch.setattr("repo_mgmt.power_gate.sleep", lambda _seconds: None)
+    cfg = make_settings(repo_dirs, RMS_ENVIRONMENT="production", RMS_ALLOW_UNAUTHENTICATED_DEV="false",
+                        RMS_API_KEY="test-owner-service-key", RMS_DRY_RUN="false", RMS_LIVE_WRITE_ENABLED="true",
+                        RMS_POWER_DRAIN_ENABLED="true", RMS_POWER_API_KEY="p"*48)
+    storage = FakeGateStorage()
+    monkeypatch.setattr(api_mod, "_get_cfg", lambda: cfg)
+    monkeypatch.setattr(api_mod, "_get_r2", lambda: storage)
+    monkeypatch.setattr(api_mod, "_readiness_payload", lambda: {"status": "ready"})
+    monkeypatch.setattr(api_mod, "_POWER_BOOT_ID", "a" * 32)
+    replace = MagicMock(return_value={"status": "completed"})
+    monkeypatch.setattr(api_mod.AuditRemediation, "replace", replace)
+    sweep = MagicMock(return_value=0)
+    headers = {"Authorization": "Bearer test-owner-service-key"}
+    power_headers = {"Authorization": "Bearer " + "p"*48}
+    route = "/admin/lifecycle/power-gate"
+    body = {"action": "acquire", "token": "b" * 32, "bootId": "a" * 32}
+    proposal = {"repository": "Jonathan-Harris1975/AIMS", "batchId": "a"*64,
+                "planDigest": "b"*64, "providerReservationDigest": "c"*64,
+                "sourceFindingIds": ["S-1"], "replacementPr": 8, "replacementHeadSha": "d"*40}
+    client = TestClient(api_mod.app)
+    try:
+        assert client.post(route, json=body).status_code == 401
+        assert client.post(route, json=body, headers=headers).status_code == 401
+        storage.active = ["active-audit"]
+        assert client.post(route, json=body, headers=power_headers).status_code == 409
+        assert client.get(route, headers=power_headers).json()["state"] == "idle"
+        storage.active = []
+        work = api_mod._begin_power_work(cfg)
+        assert client.post(route, json=body, headers=power_headers).status_code == 409
+        api_mod._finish_power_work(work)
+        assert client.post(route, json=body, headers=power_headers).json()["safe"] is True
+        assert client.post("/rebuild/on-brand/run", json={"dry_run": True}, headers=headers).status_code == 503
+        assert client.post("/remediation/content/run-1/replacement", json=proposal, headers=headers).status_code == 503
+        replace.assert_not_called()
+        with pytest.raises(api_mod.AdmissionError):
+            api_mod._guarded_remediation_call(cfg, sweep)
+        sweep.assert_not_called()
+        # Reboot changes the process identity, not the durable drain.
+        monkeypatch.setattr(api_mod, "_POWER_BOOT_ID", "c" * 32)
+        assert client.get(route, headers=power_headers).json()["state"] == "drain"
+        assert client.post(route, json={**body, "action": "release"}, headers=power_headers).status_code == 409
+        assert client.post(route, json={**body, "action": "release", "bootId": "c"*32, "token": "d"*32},
+                           headers=power_headers).status_code == 409
+        assert client.post(route, json={**body, "action": "release", "bootId": "c"*32},
+                           headers=power_headers).json()["released"] is True
+        assert api_mod._guarded_remediation_call(cfg, sweep) == 0
+        sweep.assert_called_once()
+        assert client.post("/remediation/content/run-1/replacement", json=proposal, headers=headers).status_code == 200
+        replace.assert_called_once()
+    finally:
+        client.close()

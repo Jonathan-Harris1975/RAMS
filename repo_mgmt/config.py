@@ -300,6 +300,9 @@ class Settings(BaseSettings):
 
     # ── Deployment guard ───────────────────────────────────────────────────
     rms_single_worker_mode: bool = True
+    # Activate only alongside the verified MAST power protocol.
+    rms_power_drain_enabled: bool = False
+    rms_power_api_key: str | None = Field(default=None, repr=False)
     rms_deployment_instance_count: int = Field(default=1, ge=1, le=64)
 
     # ── API server ─────────────────────────────────────────────────────────
@@ -322,6 +325,7 @@ class Settings(BaseSettings):
         "rms_validate_after_each_task",
         "rms_revert_on_validation_failure",
         "rms_single_worker_mode",
+        "rms_power_drain_enabled",
         "rms_repo_bootstrap_enabled",
         "rms_optimisation_enabled",
         "rms_allow_unauthenticated_dev",
