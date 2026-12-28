@@ -2103,8 +2103,8 @@ async def trigger_run(
         _remember_idempotency(idem_key, (typed_pipeline_id, run_id, dry_run), cfg)
     background_tasks.add_task(
         _run_pipeline_bg, typed_pipeline_id, dry_run, run_id, audit_json_key,
-        operation=operation,
-        power_work=power_work,
+        operation,
+        power_work,
     )
 
     return JSONResponse(
