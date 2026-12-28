@@ -203,6 +203,45 @@ class R2Client:
         except (EndpointConnectionError, BotoCoreError) as exc:
             raise R2Error(f"R2 create-once outcome is uncertain: {_error_summary(exc)}") from exc
 
+    def read_power_gate(self, bucket: str, key: str) -> tuple[bytes, str] | None:
+        """Read one small gate and its strong ETag; only NoSuchKey is absence."""
+        stream = None
+        try:
+            response = self._client.get_object(Bucket=bucket, Key=key)
+            stream = response["Body"]
+            body = bytes(stream.read(4097))
+            etag = response.get("ETag")
+            if len(body) > 4096 or not isinstance(etag, str) or not etag.startswith('"') or not etag.endswith('"'):
+                raise R2Error("Invalid power gate object")
+            return body, etag
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in {"NoSuchKey", "404"}:
+                return None
+            raise R2Error("Power gate read failed") from exc
+        except (BotoCoreError, OSError) as exc:
+            raise R2Error("Power gate read failed") from exc
+        finally:
+            if stream is not None:
+                stream.close()
+
+    def write_power_gate(self, bucket: str, key: str, body: bytes, etag: str | None) -> bool:
+        """Compare-and-set; never overwrite or retry as an unconditional write."""
+        endpoint = urlsplit(self._endpoint)
+        if endpoint.scheme != "https" or not (endpoint.hostname or "").endswith(".r2.cloudflarestorage.com"):
+            raise R2Error("Power gate requires Cloudflare R2")
+        if etag is None:
+            return self.put_object_if_absent(bucket, key, body)
+        try:
+            self._client.put_object(Bucket=bucket, Key=key, Body=body,
+                                    ContentType="application/json", IfMatch=etag)
+            return True
+        except ClientError as exc:
+            if exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 412:
+                return False
+            raise R2Error("Power gate compare-and-set failed") from exc
+        except (BotoCoreError, OSError) as exc:
+            raise R2Error("Power gate write outcome uncertain") from exc
+
     def list_objects(self, bucket: str, prefix: str, *, max_keys: int = 1000) -> list[str]:
         """
         List object keys under *prefix* in *bucket*.
