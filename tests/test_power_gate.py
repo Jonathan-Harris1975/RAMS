@@ -184,3 +184,52 @@ def test_malformed_expected_transition_record_fail_closed():
     storage.record = (json.dumps(record).encode(), '"invalid"')
     with pytest.raises(R2Error):
         original.read()
+
+
+def test_reconcile_stale_idle_boot_single_transition_and_no_replay():
+    storage = FakeGateStorage()
+    g = gate(storage)
+    assert g.acquire("work", "old", "a"*32)
+    assert g.release("work", "old", "a"*32)
+    stale, _ = g.read()
+    assert stale["bootId"] == "a"*32
+    storage.active = ["unresolved"]
+    assert g.reconcile_idle("x"*32, "b"*32, stale["transitionId"]) is None
+    assert g.read()[0] == stale
+    storage.active = []
+    actual = g.reconcile_idle("x"*32, "b"*32, stale["transitionId"])
+    assert actual and actual["bootId"] == "b"*32 and actual["state"] == "idle"
+    assert actual["transitionId"] != stale["transitionId"]
+    assert actual["recordedAt"] >= stale["recordedAt"]
+    for prior in (stale["transitionId"], actual["transitionId"]):
+        with pytest.raises(IdleTransitionChanged):
+            g.reconcile_idle("x"*32, "b"*32, prior)
+    assert g.read()[0] == actual
+
+
+def test_reconcile_aba_work_or_drain_refuses_stale_etag():
+    class Intervening(FakeGateStorage):
+        race = False
+
+        def write_power_gate(self, bucket, key, body, etag):
+            if self.race and json.loads(body)["state"] == "idle":
+                self.race = False
+                other = gate(self)
+                assert other.acquire("work", "concurrent", "b"*32)
+                assert other.release("work", "concurrent", "b"*32)
+            return super().write_power_gate(bucket, key, body, etag)
+
+    storage = Intervening()
+    g = gate(storage)
+    with pytest.raises(IdleTransitionChanged):
+        g.reconcile_idle("x"*32, "b"*32, "a"*32)
+    assert g.acquire("drain", "drain", "a"*32)
+    current, _ = g.read()
+    with pytest.raises(IdleTransitionChanged):
+        g.reconcile_idle("x"*32, "b"*32, current["transitionId"])
+    assert g.release("drain", "drain", "a"*32)
+    current, _ = g.read()
+    storage.race = True
+    with pytest.raises(IdleTransitionChanged):
+        g.reconcile_idle("x"*32, "b"*32, current["transitionId"])
+    assert g.read()[0]["token"] == "concurrent"
