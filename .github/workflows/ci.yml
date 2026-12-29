@@ -2,6 +2,12 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      private_security_scan:
+        description: "Run the isolated RAMS application scan (never public or live)"
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -190,15 +196,18 @@ jobs:
           docker run --rm rams:ci npm --version
           docker run --rm rams:ci node -e "process.exit(Number(process.versions.node.split('.')[0]) === 24 ? 0 : 1)"
           docker run --rm rams:ci sh -ec 'test ! -w /app; touch /tmp/rams-write-check; ! python -m pip --version >/dev/null 2>&1; python -c "import repo_mgmt.api, repo_mgmt.pipeline"'
-      - name: Boot API and probe health/readiness shape
+      - name: Boot API and verify isolated private security boundary
         run: |
           ci_api_key="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
           test -n "$ci_api_key"
-          docker run -d --name rams-ci-api -p 8000:8000 \
-            -e R2_ENDPOINT='https://test.r2.cloudflarestorage.com' \
+          ci_power_key="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          test -n "$ci_power_key" && test "$ci_api_key" != "$ci_power_key"
+          docker run -d --name rams-ci-api -p 127.0.0.1:8000:8000 \
+            -e R2_ENDPOINT='https://127.0.0.1:9' \
             -e R2_ACCESS_KEY_ID='test-key' \
             -e R2_SECRET_ACCESS_KEY='test-secret' \
             -e OPENROUTER_API_KEY='test-or-key' \
+            -e OPENROUTER_API_BASE='https://127.0.0.1:9/api/v1' \
             -e OPENROUTER_PRIMARY_MODEL='qwen/qwen3.7-plus' \
             -e OPENROUTER_SECONDARY_MODEL='openai/gpt-5.4-mini' \
             -e OPENROUTER_TRIAGE_MODEL='openai/gpt-5.4-nano' \
@@ -209,6 +218,10 @@ jobs:
             -e RMS_LIVE_WRITE_ENABLED='false' \
             -e RMS_PUSH_ENABLED='false' \
             -e RMS_CREATE_PR='false' \
+            -e RMS_ENVIRONMENT='production' \
+            -e RMS_ALLOW_UNAUTHENTICATED_DEV='false' \
+            -e RMS_POWER_DRAIN_ENABLED='false' \
+            -e RMS_POWER_API_KEY="$ci_power_key" \
             -e RMS_API_KEY="$ci_api_key" \
             rams:ci
           trap 'docker logs rams-ci-api || true; docker rm -f rams-ci-api || true' EXIT
@@ -269,12 +282,25 @@ jobs:
           assert 'OpenRouter requests' in warmup['excludedWork']
           PY
 
+          export RAMS_CI_SYNTHETIC_API_TOKEN="$ci_api_key"
+          export RAMS_CI_SYNTHETIC_POWER_TOKEN="$ci_power_key"
+          python scripts/verify_private_api_security.py
+          unset RAMS_CI_SYNTHETIC_API_TOKEN RAMS_CI_SYNTHETIC_POWER_TOKEN
+
           docker stop --time 30 rams-ci-api
           docker logs rams-ci-api 2>&1 | grep -F "Application shutdown complete."
           exit_code="$(docker inspect --format '{{.State.ExitCode}}' rams-ci-api)"
           test "$exit_code" = "0" || test "$exit_code" = "143"
           docker rm rams-ci-api
           trap - EXIT
+
+      - name: Run isolated ZAP full scan
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.private_security_scan == true) ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           github.event.pull_request.head.ref == 'dot/rams-sage-private-readiness-29')
+        run: bash scripts/verify_isolated_zap.sh
 
   notify_failure:
     name: Notify central operations on CI failure

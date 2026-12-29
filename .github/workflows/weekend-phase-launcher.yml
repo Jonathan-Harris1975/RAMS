@@ -4,8 +4,6 @@ on:
   schedule:
     - cron: "0 15 * * 6"
     - cron: "0 14 * * 6"
-    - cron: "0 18 1 * *"
-    - cron: "0 17 1 * *"
   workflow_dispatch:
     inputs:
       phase:
@@ -56,8 +54,6 @@ jobs:
             case "${SCHEDULE_EXPR}:${london_offset}" in
               "0 14 * * 6:+0100"|"0 15 * * 6:+0000")
                 phase="ci"; workflow="ci.yml" ;;
-              "0 17 1 * *:+0100"|"0 18 1 * *:+0000")
-                phase="dast"; workflow="dast.yml" ;;
             esac
           fi
           if [ -z "$phase" ]; then
@@ -93,6 +89,7 @@ jobs:
         if: always()
         run: |
           echo "CI: Sat 15:00–Sat 17:30"
-          echo "DAST: monthly on the 1st at 18:00 Europe/London"
+          echo "Public-origin DAST: no schedule; owner-controlled manual rollback only"
+          echo "Private application security: CI boundary gate; isolated full scan on demand"
           echo "Repository Council: on demand (Run workflow → phase=council)"
           echo "Weekend operating envelope: Friday 20:00 to Monday 04:00 Europe/London"

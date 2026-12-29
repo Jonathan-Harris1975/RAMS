@@ -116,6 +116,24 @@ jobs:
             fi
           else
             dast_state="DAST_DISABLED"
+            # A disabled public-origin scan is explicit, never treated as a pass.
+            # Find exact-main, successful private fixture coverage (manual private
+            # scan runs may be followed by regular CI runs with that scan skipped).
+            private_contract="missing"; private_scan="missing"; private_run=""
+            while read -r ci_run; do
+              [ -n "$ci_run" ] || continue
+              jobs="$(gh api --paginate "repos/${REPO}/actions/runs/${ci_run}/jobs?per_page=100" | jq -s 'map(.jobs) | add')" || continue
+              contract="$(jq -r '[.[] | select(.name == "Docker runtime and API smoke" and .conclusion == "success") | .steps[] | select(.name == "Boot API and verify isolated private security boundary") | .conclusion] | last // "missing"' <<< "$jobs")"
+              scan="$(jq -r '[.[] | select(.name == "Docker runtime and API smoke" and .conclusion == "success") | .steps[] | select(.name == "Run isolated ZAP full scan") | .conclusion] | last // "missing"' <<< "$jobs")"
+              if [ "$contract" = "success" ]; then private_contract="success"; fi
+              if [ "$contract" = "success" ] && [ "$scan" = "success" ]; then
+                private_scan="success"; private_run="$ci_run"; break
+              fi
+            done < <(jq -r --arg target "$TARGET_SHA" '[.[] | select(.head_sha == $target and .name == "CI" and .event != "pull_request" and .status == "completed" and .conclusion == "success")] | sort_by(.run_number,.run_attempt) | reverse | .[:10] | .[].id' <<< "$runs")
+            evidence="$(jq --arg contract "$private_contract" --arg scan "$private_scan" --arg run "$private_run" '.privateApiSecurity={boundary:$contract,isolatedFullScan:$scan,evidenceRunId:$run,scope:"isolated fixture; not live ingress evidence"}' <<< "$evidence")"
+            if [ "$private_contract" != "success" ] || [ "$private_scan" != "success" ]; then
+              failures="$(jq '. + ["Exact-main private application/API security evidence missing; run CI with private_security_scan=true."]' <<< "$failures")"
+            fi
           fi
           evidence="$(jq --arg v "$dast_state" '.dast=$v' <<< "$evidence")"
 
@@ -164,6 +182,8 @@ jobs:
               f"| GitHub native auto-merge policy | {'PASS' if evidence.get('githubNativeAutoMergePolicy') else 'FAIL'} ({evidence.get('githubNativeAutoMergeController', 'unknown')} controller) |",
               f"| Koyeb deployment | {evidence.get('koyebDeployment', 'unknown')} |",
               f"| DAST | {evidence.get('dast', 'unknown')} |",
+              f"| Private API boundary (isolated) | {evidence.get('privateApiSecurity', {}).get('boundary', 'not assessed')} |",
+              f"| Private active scan (isolated) | {evidence.get('privateApiSecurity', {}).get('isolatedFullScan', 'not assessed')} |",
               f"| Open autonomy blockers | {evidence.get('autonomyBlockerCount', 'unknown')} |",
               "",
               "## Open autonomy blockers",

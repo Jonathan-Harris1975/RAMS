@@ -2,8 +2,9 @@ RAMS CI setup
 
 Schedule
 - Authoritative RAMS weekend window uses Europe/London and is dispatched by weekend-phase-launcher.yml:
-  - CI: Saturday 03:30-06:00.
-  - DAST: monthly on the 1st at 18:00 Europe/London.
+  - CI: Saturday 15:00 Europe/London (existing scheduled maintenance).
+  - Public-origin DAST: no recurring schedule after the verified private cutover; manual rollback only with the existing authorised setting.
+  - Private application security: required CI HTTP boundary; isolated full scan via CI private_security_scan=true on demand.
 - Repository Council: on demand via the launcher's manual `council` choice; not a scheduled phase.
 - The launcher carries paired UTC cron expressions so the named local slots remain correct across BST/GMT changes.
 - Renovate has its own committed dependency schedule and remains independent of the CI/DAST/Council phase launcher.
@@ -36,10 +37,10 @@ AUTONOMOUS PROVING-GROUP SETUP
 - Kilo may prepare dependency-manifest/lockfile/build fixes when evidence requires them, but all changes remain PR-only and must pass existing gates.
 - GitHub native auto-merge is the sole routine automated merge authority for eligible admitted automation PRs after exact-head checks pass. Trusted admission verifies policy and records eligibility; GitHub rulesets and required checks remain authoritative.
 - Enable GitHub native auto-merge for eligible Renovate, Kilo, cto.new and repair-automation PRs only after exact-head checks pass. Native auto-merge must not bypass active rulesets or required checks.
-- DAST is enabled only when the authorised repository variables DAST_ENABLED=true and DAST_TARGET_URL is non-empty; the target must be HTTPS.
+- Public-origin DAST is enabled only when the authorised effective DAST_ENABLED=true and DAST_TARGET_URL is non-empty; the target must be HTTPS. Do not disable/remove the origin or its DAST configuration before docs/RAMS_SAGE_PRIVATE_ACCEPTANCE.md is satisfied.
 - DAST and Council workflow evidence is persisted to the existing Cloudflare R2 bucket hive-repositories, bound to repository, exact default SHA, workflow run ID and run attempt.
 - R2 workflow persistence uses repository Actions secrets R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY and the established RAMS R2 endpoint (or repository variable R2_ENDPOINT). Missing/insufficient bucket credentials are a persistence failure, not success.
-- Repository Council now certifies the exact current default-branch SHA directly from live CI/security, autonomy-state, native auto-merge policy, DAST and Koyeb deployment evidence. Kilo is not the Council certifier; Kilo remains the deterministic repair agent.
+- Repository Council now certifies the exact current default-branch SHA directly from live CI/security, autonomy-state, native auto-merge policy, public DAST or exact-main isolated private API/full-scan evidence, and Koyeb deployment evidence. Kilo is not the Council certifier; Kilo remains the deterministic repair agent.
 - Codecov remains repository-specific and must not be treated as a required merge gate unless the live ruleset says otherwise.
 
 - GitHub Actions must be allowed to create pull requests in repository Actions settings for the autonomous repair-PR workflow.
