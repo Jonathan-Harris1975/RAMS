@@ -26,6 +26,7 @@ class PowerGate:
         self.r2 = r2
         self.bucket = cfg.r2_bucket_audits
         self.key = f"{cfg.rms_report_prefix}/lifecycle/power-gate-v1.json"
+        self.active_prefix = f"{cfg.rms_report_prefix}/remediation/active/"
 
     def read(self) -> tuple[dict[str, Any], str | None]:
         record = self.r2.read_power_gate(self.bucket, self.key)
@@ -116,6 +117,25 @@ class PowerGate:
             if actual.get("transitionId") != expected_transition_id:
                 raise IdleTransitionChanged("Expected idle transition changed during acquisition")
         return acquired
+
+    def reconcile_idle(self, token: str, boot_id: str, expected_transition_id: str) -> dict[str, Any] | None:
+        """Certify a stale boot's persisted idle state, without acquiring a drain."""
+        current, etag = self.read()
+        if (etag is None or current["state"] != "idle" or current.get("transitionId") != expected_transition_id
+                or not re.fullmatch(r"[a-f0-9]{32}", current.get("bootId", ""))
+                or current["bootId"] == boot_id):
+            raise IdleTransitionChanged("Exact stale idle transition is no longer current")
+        # Every writer and remediation repair first acquires the same exclusive
+        # gate. The original ETag rejects even completed intervening work.
+        if self.r2.list_objects(self.bucket, self.active_prefix, max_keys=1):
+            return None
+        if not self._transition(current, etag, "idle", token, boot_id):
+            raise IdleTransitionChanged("Stale idle transition changed during reconciliation")
+        actual, _ = self.read()
+        if (actual["state"] != "idle" or actual.get("bootId") != boot_id or actual.get("token") != token
+                or actual.get("transitionId") == expected_transition_id):
+            raise R2Error("Reconciled idle transition no longer current")
+        return actual
 
     def release(self, kind: str, token: str, boot_id: str) -> bool:
         current, etag = self.read()

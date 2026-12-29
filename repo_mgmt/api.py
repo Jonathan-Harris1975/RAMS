@@ -1171,15 +1171,17 @@ def _power_auth_error(authorization: str | None) -> JSONResponse | None:
 
 class PowerDrainRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    action: Literal["acquire", "release"]
+    action: Literal["acquire", "release", "reconcile-idle"]
     token: str = Field(pattern=r"^[a-f0-9]{32}$")
     bootId: str = Field(pattern=r"^[a-f0-9]{32}$")
     expectedTransitionId: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
     @model_validator(mode="after")
-    def expected_transition_only_on_acquire(self) -> PowerDrainRequest:
-        if self.expectedTransitionId is not None and self.action != "acquire":
-            raise ValueError("Expected transition is only allowed for drain acquisition")
+    def expected_transition_contract(self) -> PowerDrainRequest:
+        if self.expectedTransitionId is not None and self.action == "release":
+            raise ValueError("Expected transition is not allowed for drain release")
+        if self.action == "reconcile-idle" and self.expectedTransitionId is None:
+            raise ValueError("Reconciliation requires the exact stale idle transition")
         return self
 
 
@@ -1196,7 +1198,7 @@ async def power_gate_status(request: Request, authorization: Annotated[str | Non
         assert gate is not None
         current, _ = await asyncio.to_thread(gate.read)
         return JSONResponse(status_code=200, content={**current, "currentBootId": _POWER_BOOT_ID,
-            "idleTransitionCAS": 1, "dependenciesReady": _readiness_payload()["status"] == "ready" and not _shutting_down})
+            "idleTransitionCAS": 1, "idleBootReconcileCAS": 1, "dependenciesReady": _readiness_payload()["status"] == "ready" and not _shutting_down})
     except (R2Error, ValueError):
         return JSONResponse(status_code=503, content={"error": "power-gate-unavailable"})
 
@@ -1223,6 +1225,14 @@ async def power_gate_change(request: Request, body: PowerDrainRequest,
                 return JSONResponse(status_code=200, content={"released": True, "currentBootId": _POWER_BOOT_ID})
             if _shutting_down or lifecycle.is_in_maintenance() or _readiness_payload()["status"] != "ready":
                 return JSONResponse(status_code=409, content={"safe": False, "reason": "not-ready"})
+            if body.action == "reconcile-idle":
+                assert body.expectedTransitionId is not None
+                current = gate.reconcile_idle(body.token, _POWER_BOOT_ID, body.expectedTransitionId)
+                if current is None:
+                    return JSONResponse(status_code=409, content={"safe": False, "reason": "durable-remediation-active"})
+                return JSONResponse(status_code=200, content={"reconciled": True,
+                    "currentBootId": _POWER_BOOT_ID, "expectedTransitionId": body.expectedTransitionId,
+                    "transitionId": current["transitionId"], "recordedAt": current["recordedAt"]})
             if not gate.acquire("drain", body.token, _POWER_BOOT_ID, body.expectedTransitionId):
                 return JSONResponse(status_code=409, content={"safe": False, "reason": "work-in-flight"})
             # CAS excludes every writer, including the repair sweep and status correction.

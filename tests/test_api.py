@@ -1089,3 +1089,45 @@ def test_optional_idle_transition_api_exact_capability_and_no_legacy_regression(
         assert client.post(route, json=body, headers=power_headers).json()["safe"] is True
     finally:
         client.close()
+
+
+def test_boot_idle_reconciliation_only_dedicated_auth_and_exact_stale_gate(monkeypatch, repo_dirs):
+    from tests.test_power_gate import FakeGateStorage
+    monkeypatch.setattr("repo_mgmt.power_gate.sleep", lambda _seconds: None)
+    cfg = make_settings(repo_dirs, RMS_ENVIRONMENT="production", RMS_ALLOW_UNAUTHENTICATED_DEV="false",
+                        RMS_API_KEY="test-owner-service-key", RMS_DRY_RUN="false", RMS_LIVE_WRITE_ENABLED="true",
+                        RMS_POWER_DRAIN_ENABLED="true", RMS_POWER_API_KEY="p"*48)
+    storage = FakeGateStorage()
+    monkeypatch.setattr(api_mod, "_get_cfg", lambda: cfg)
+    monkeypatch.setattr(api_mod, "_get_r2", lambda: storage)
+    monkeypatch.setattr(api_mod, "_readiness_payload", lambda: {"status": "ready"})
+    monkeypatch.setattr(api_mod, "_POWER_BOOT_ID", "a"*32)
+    headers = {"Authorization": "Bearer " + "p"*48}
+    route = "/admin/lifecycle/power-gate"
+    client = TestClient(api_mod.app)
+    try:
+        work = api_mod._begin_power_work(cfg)
+        api_mod._finish_power_work(work)
+        stale = client.get(route, headers=headers).json()
+        monkeypatch.setattr(api_mod, "_POWER_BOOT_ID", "b"*32)
+        body = {"action": "reconcile-idle", "token": "c"*32, "bootId": "b"*32,
+                "expectedTransitionId": stale["transitionId"]}
+        assert client.post(route, json=body).status_code == 401
+        assert client.post(route, json=body, headers={"Authorization": "Bearer test-owner-service-key"}).status_code == 401
+        assert client.post(route, json={**body, "bootId": "a"*32}, headers=headers).status_code == 409
+        assert client.post(route, json={**body, "expectedTransitionId": None}, headers=headers).status_code == 422
+        storage.active = ["held"]
+        assert client.post(route, json=body, headers=headers).status_code == 409
+        storage.active = []
+        response = client.post(route, json=body, headers=headers)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["reconciled"] is True and result["currentBootId"] == "b"*32
+        current = client.get(route, headers=headers).json()
+        assert current["idleBootReconcileCAS"] == 1
+        assert current["transitionId"] == result["transitionId"] != stale["transitionId"]
+        assert current["state"] == "idle" and current["bootId"] == "b"*32
+        assert client.post(route, json=body, headers=headers).status_code == 409
+        assert client.get(route, headers=headers).json() == current
+    finally:
+        client.close()
