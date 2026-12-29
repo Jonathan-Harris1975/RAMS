@@ -24,7 +24,7 @@ from uuid import uuid4
 import httpx
 from fastapi import BackgroundTasks, Body, FastAPI, Header, Path, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -41,7 +41,7 @@ from repo_mgmt.config import (
 )
 from repo_mgmt.git_manager import GitManager
 from repo_mgmt import lifecycle
-from repo_mgmt.power_gate import PowerGate
+from repo_mgmt.power_gate import IdleTransitionChanged, PowerGate
 from repo_mgmt.model_defaults import restore_pinned_model_defaults
 from repo_mgmt.model_router import ModelRouter
 from repo_mgmt.ops_alerts import send_operational_event
@@ -1174,6 +1174,13 @@ class PowerDrainRequest(BaseModel):
     action: Literal["acquire", "release"]
     token: str = Field(pattern=r"^[a-f0-9]{32}$")
     bootId: str = Field(pattern=r"^[a-f0-9]{32}$")
+    expectedTransitionId: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+
+    @model_validator(mode="after")
+    def expected_transition_only_on_acquire(self) -> PowerDrainRequest:
+        if self.expectedTransitionId is not None and self.action != "acquire":
+            raise ValueError("Expected transition is only allowed for drain acquisition")
+        return self
 
 
 @app.get("/admin/lifecycle/power-gate")
@@ -1189,7 +1196,7 @@ async def power_gate_status(request: Request, authorization: Annotated[str | Non
         assert gate is not None
         current, _ = await asyncio.to_thread(gate.read)
         return JSONResponse(status_code=200, content={**current, "currentBootId": _POWER_BOOT_ID,
-            "dependenciesReady": _readiness_payload()["status"] == "ready" and not _shutting_down})
+            "idleTransitionCAS": 1, "dependenciesReady": _readiness_payload()["status"] == "ready" and not _shutting_down})
     except (R2Error, ValueError):
         return JSONResponse(status_code=503, content={"error": "power-gate-unavailable"})
 
@@ -1216,7 +1223,7 @@ async def power_gate_change(request: Request, body: PowerDrainRequest,
                 return JSONResponse(status_code=200, content={"released": True, "currentBootId": _POWER_BOOT_ID})
             if _shutting_down or lifecycle.is_in_maintenance() or _readiness_payload()["status"] != "ready":
                 return JSONResponse(status_code=409, content={"safe": False, "reason": "not-ready"})
-            if not gate.acquire("drain", body.token, _POWER_BOOT_ID):
+            if not gate.acquire("drain", body.token, _POWER_BOOT_ID, body.expectedTransitionId):
                 return JSONResponse(status_code=409, content={"safe": False, "reason": "work-in-flight"})
             # CAS excludes every writer, including the repair sweep and status correction.
             # Certify durable idle under that fence, never from a cached /livez response.
@@ -1227,7 +1234,11 @@ async def power_gate_change(request: Request, body: PowerDrainRequest,
                     raise R2Error("Drain release not confirmed")
                 return JSONResponse(status_code=409, content={"safe": False, "reason": "durable-remediation-active"})
             return JSONResponse(status_code=200, content={"safe": True, "token": body.token,
-                                                          "currentBootId": _POWER_BOOT_ID})
+                "currentBootId": _POWER_BOOT_ID,
+                **({"expectedTransitionId": body.expectedTransitionId} if body.expectedTransitionId is not None else {})})
+        except IdleTransitionChanged:
+            return JSONResponse(status_code=409, content={"safe": False, "reason": "idle-transition-changed",
+                "currentBootId": _POWER_BOOT_ID, "expectedTransitionId": body.expectedTransitionId})
         except (R2Error, ValueError):
             # Marker might have committed; retain until exact owner reconciles.
             return JSONResponse(status_code=503, content={"safe": False, "error": "power-gate-unverified"})
