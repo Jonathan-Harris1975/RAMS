@@ -7,6 +7,7 @@ No expiry: an uncertain or crashed writer is never silently replayed.
 from __future__ import annotations
 
 import json
+import re
 from time import sleep
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -14,6 +15,10 @@ from typing import Any
 
 from repo_mgmt.config import Settings
 from repo_mgmt.r2_client import R2Client, R2Error
+
+
+class IdleTransitionChanged(ValueError):
+    """The exact expected idle transition is no longer current."""
 
 
 class PowerGate:
@@ -33,14 +38,19 @@ class PowerGate:
                      and data.get("state") in {"idle", "work", "drain"}
                      and isinstance(data.get("transitionId"), str)
                      and isinstance(data.get("token"), str)
-                     and isinstance(data.get("bootId"), str))
+                     and isinstance(data.get("bootId"), str)
+                     and ("expectedIdleTransitionId" not in data or (
+                         data["state"] == "drain"
+                         and isinstance(data["expectedIdleTransitionId"], str)
+                         and re.fullmatch(r"[a-f0-9]{32}", data["expectedIdleTransitionId"]) is not None)))
         except (ValueError, TypeError):
             valid = False
         if not valid:
             raise R2Error("Malformed power gate; refusing admission")
         return data, etag
 
-    def _transition(self, current: dict[str, Any], etag: str | None, state: str, token: str, boot_id: str) -> bool:
+    def _transition(self, current: dict[str, Any], etag: str | None, state: str, token: str, boot_id: str,
+                    expected_transition_id: str | None = None) -> bool:
         # R2 limits rapid writes to one key. A short bounded spacing avoids
         # making a fast sweep/status read leave an otherwise healthy gate held.
         if etag is not None:
@@ -58,6 +68,8 @@ class PowerGate:
             "transitionId": uuid4().hex,
             "recordedAt": datetime.now(timezone.utc).isoformat(),
         }
+        if expected_transition_id is not None:
+            record["expectedIdleTransitionId"] = expected_transition_id
         try:
             written = self.r2.write_power_gate(self.bucket, self.key,
                                                json.dumps(record, sort_keys=True).encode(), etag)
@@ -75,16 +87,35 @@ class PowerGate:
             raise R2Error("Power gate write was not confirmed")
         return False
 
-    def acquire(self, kind: str, token: str, boot_id: str) -> bool:
+    def acquire(self, kind: str, token: str, boot_id: str, expected_transition_id: str | None = None) -> bool:
         if kind not in {"work", "drain"}:
             raise ValueError("Invalid power gate kind")
+        if expected_transition_id is not None and (kind != "drain" or
+                                                   not re.fullmatch(r"[a-f0-9]{32}", expected_transition_id)):
+            raise ValueError("Invalid expected idle transition")
         current, etag = self.read()
         if current["state"] != "idle":
-            # Only a drain with the same exact identity may be read back.
-            # Work is never replayed on the basis of a held gate.
-            return bool(kind == "drain" and current["state"] == kind
-                        and current["token"] == token and current["bootId"] == boot_id)
-        return self._transition(current, etag, kind, token, boot_id)
+            # Only the exact same drain token, boot, and predecessor (if
+            # present) may be read back. A legacy replay cannot certify a new
+            # expected-transition drain without that proof.
+            if (kind == "drain" and current["state"] == kind and current["token"] == token
+                    and current["bootId"] == boot_id):
+                return current.get("expectedIdleTransitionId") == expected_transition_id
+            if expected_transition_id is not None and current.get("transitionId") != expected_transition_id:
+                raise IdleTransitionChanged("Expected idle transition is no longer current")
+            return False
+        if expected_transition_id is not None and (etag is None or current.get("transitionId") != expected_transition_id
+                                                   or current.get("bootId") != boot_id):
+            raise IdleTransitionChanged("Expected idle transition is no longer current")
+        # The same ETag read above guards the conditional write. A complete
+        # work->idle ABA produces a new unique transition ID and a different
+        # ETag, so a stale observation can never acquire a drain.
+        acquired = self._transition(current, etag, kind, token, boot_id, expected_transition_id)
+        if not acquired and expected_transition_id is not None:
+            actual, _ = self.read()
+            if actual.get("transitionId") != expected_transition_id:
+                raise IdleTransitionChanged("Expected idle transition changed during acquisition")
+        return acquired
 
     def release(self, kind: str, token: str, boot_id: str) -> bool:
         current, etag = self.read()

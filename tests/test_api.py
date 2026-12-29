@@ -1043,3 +1043,49 @@ def test_power_drain_fences_all_writer_paths_and_survives_boot(monkeypatch, repo
         replace.assert_called_once()
     finally:
         client.close()
+
+
+def test_optional_idle_transition_api_exact_capability_and_no_legacy_regression(monkeypatch, repo_dirs):
+    from tests.test_power_gate import FakeGateStorage
+    monkeypatch.setattr("repo_mgmt.power_gate.sleep", lambda _seconds: None)
+    cfg = make_settings(repo_dirs, RMS_ENVIRONMENT="production", RMS_ALLOW_UNAUTHENTICATED_DEV="false",
+                        RMS_API_KEY="test-owner-service-key", RMS_DRY_RUN="false", RMS_LIVE_WRITE_ENABLED="true",
+                        RMS_POWER_DRAIN_ENABLED="true", RMS_POWER_API_KEY="p"*48)
+    storage = FakeGateStorage()
+    monkeypatch.setattr(api_mod, "_get_cfg", lambda: cfg)
+    monkeypatch.setattr(api_mod, "_get_r2", lambda: storage)
+    monkeypatch.setattr(api_mod, "_readiness_payload", lambda: {"status": "ready"})
+    monkeypatch.setattr(api_mod, "_POWER_BOOT_ID", "a" * 32)
+    power_headers = {"Authorization": "Bearer " + "p"*48}
+    route = "/admin/lifecycle/power-gate"
+    body = {"action": "acquire", "token": "b" * 32, "bootId": "a" * 32}
+    client = TestClient(api_mod.app)
+    try:
+        assert client.get(route).status_code == 401
+        assert client.get(route, headers=power_headers).json()["idleTransitionCAS"] == 1
+        assert client.post(route, json={**body, "expectedTransitionId": "f"*32}, headers=power_headers).status_code == 409
+        assert storage.record is None
+        work = api_mod._begin_power_work(cfg)
+        api_mod._finish_power_work(work)
+        old = client.get(route, headers=power_headers).json()["transitionId"]
+        work = api_mod._begin_power_work(cfg)
+        api_mod._finish_power_work(work)
+        current = client.get(route, headers=power_headers).json()["transitionId"]
+        assert current != old
+        conflict = client.post(route, json={**body, "expectedTransitionId": old}, headers=power_headers)
+        assert conflict.status_code == 409
+        assert conflict.json() == {"safe": False, "reason": "idle-transition-changed", "currentBootId": "a"*32,
+                                   "expectedTransitionId": old}
+        assert client.get(route, headers=power_headers).json()["state"] == "idle"
+        assert client.post(route, json={**body, "expectedTransitionId": "malformed"}, headers=power_headers).status_code == 422
+        assert client.post(route, json={**body, "action": "release", "expectedTransitionId": current}, headers=power_headers).status_code == 422
+        exact = client.post(route, json={**body, "expectedTransitionId": current}, headers=power_headers)
+        assert exact.status_code == 200
+        assert exact.json() == {"safe": True, "token": "b"*32, "currentBootId": "a"*32, "expectedTransitionId": current}
+        assert client.post(route, json=body, headers=power_headers).status_code == 409
+        assert client.post(route, json={**body, "expectedTransitionId": old}, headers=power_headers).status_code == 409
+        assert client.post(route, json={**body, "expectedTransitionId": current}, headers=power_headers).json() == exact.json()
+        assert client.post(route, json={**body, "action": "release"}, headers=power_headers).json()["released"] is True
+        assert client.post(route, json=body, headers=power_headers).json()["safe"] is True
+    finally:
+        client.close()

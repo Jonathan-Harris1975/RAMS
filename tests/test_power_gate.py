@@ -1,12 +1,13 @@
 """Synthetic, thread-safe CAS tests; no live storage or provider calls."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 from threading import Lock
 from types import SimpleNamespace
 
 import pytest
 
-from repo_mgmt.power_gate import PowerGate
+from repo_mgmt.power_gate import IdleTransitionChanged, PowerGate
 from repo_mgmt.r2_client import R2Error
 
 
@@ -99,3 +100,87 @@ def test_read_failure_and_malformed_record_fail_closed():
     storage.record = (b'{"state":"idle"}', '"etag"')
     with pytest.raises(R2Error):
         gate(storage).acquire("work", "w", "boot")
+
+
+def test_expected_transition_exact_drain_readback_and_legacy_compatibility():
+    storage = FakeGateStorage()
+    original = gate(storage)
+    with pytest.raises(IdleTransitionChanged):
+        original.acquire("drain", "drain", "boot", "a" * 32)
+    assert storage.record is None
+    assert original.acquire("work", "completed", "boot")
+    assert original.release("work", "completed", "boot")
+    predecessor = original.read()[0]["transitionId"]
+    with pytest.raises(IdleTransitionChanged):
+        original.acquire("drain", "drain", "different-boot", predecessor)
+    with pytest.raises(ValueError):
+        original.acquire("work", "work", "boot", predecessor)
+    assert original.acquire("drain", "drain", "boot", predecessor)
+    held, etag = original.read()
+    assert held["expectedIdleTransitionId"] == predecessor
+    assert held["transitionId"] != predecessor
+    assert gate(storage).acquire("drain", "drain", "boot", predecessor)
+    assert gate(storage).read()[1] == etag
+    assert not gate(storage).acquire("drain", "drain", "boot", "f" * 32)
+    assert not gate(storage).acquire("drain", "drain", "boot")  # no predecessor proof
+    assert not gate(storage).acquire("work", "next", "boot")
+    assert gate(storage).release("drain", "drain", "next-boot")
+    assert "expectedIdleTransitionId" not in gate(storage).read()[0]
+    assert gate(storage).acquire("drain", "legacy", "next-boot")
+    assert gate(storage).acquire("drain", "legacy", "next-boot")  # ordinary compatibility
+
+
+def test_completed_work_between_observation_and_cas_cannot_acquire_drain():
+    class InterveningWriter(FakeGateStorage):
+        race = False
+
+        def write_power_gate(self, bucket, key, body, etag):
+            if self.race and json.loads(body)["state"] == "drain":
+                self.race = False
+                writer = gate(self)
+                assert writer.acquire("work", "intervening", "boot")
+                assert writer.release("work", "intervening", "boot")
+            return super().write_power_gate(bucket, key, body, etag)
+    storage = InterveningWriter()
+    original = gate(storage)
+    assert original.acquire("work", "first", "boot")
+    assert original.release("work", "first", "boot")
+    observed, _ = original.read()
+    storage.race = True
+    with pytest.raises(IdleTransitionChanged):
+        original.acquire("drain", "idle-drain", "boot", observed["transitionId"])
+    current, _ = original.read()
+    assert current["state"] == "idle"
+    assert current["transitionId"] != observed["transitionId"]
+    assert current["token"] == "intervening"
+    with pytest.raises(IdleTransitionChanged):
+        original.acquire("drain", "idle-drain", "boot", observed["transitionId"])
+
+
+def test_expected_transition_lost_write_response_only_exact_drain_readback_certifies():
+    storage = FakeGateStorage()
+    original = gate(storage)
+    assert original.acquire("work", "first", "boot")
+    assert original.release("work", "first", "boot")
+    transition = original.read()[0]["transitionId"]
+    storage.uncertain = True
+    with pytest.raises(R2Error):
+        original.acquire("drain", "idle-drain", "boot", transition)
+    storage.uncertain = False
+    storage.fail_read = False
+    exact, tag = gate(storage).read()
+    assert exact["expectedIdleTransitionId"] == transition
+    assert gate(storage).acquire("drain", "idle-drain", "boot", transition)
+    assert not gate(storage).acquire("drain", "idle-drain", "boot", "f" * 32)
+    assert gate(storage).read()[1] == tag
+
+
+def test_malformed_expected_transition_record_fail_closed():
+    storage = FakeGateStorage()
+    original = gate(storage)
+    assert original.acquire("work", "first", "boot")
+    record, _ = original.read()
+    record["expectedIdleTransitionId"] = "f" * 32
+    storage.record = (json.dumps(record).encode(), '"invalid"')
+    with pytest.raises(R2Error):
+        original.read()
