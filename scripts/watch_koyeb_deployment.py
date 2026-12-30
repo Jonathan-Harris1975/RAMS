@@ -12,7 +12,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any, Iterable
 
-from ops_notify import send_event
+from ops_notify import _safe_deployment, _sage_enabled, send_event
 
 SUCCESS = {"healthy"}
 FAILURE = {"error", "failed", "unhealthy", "cancelled", "canceled"}
@@ -229,8 +229,12 @@ def _attestation_refused(
     run_url = ""
     if repository and run_id.isdigit():
         run_url = f"{os.getenv('GITHUB_SERVER_URL', 'https://github.com').rstrip('/')}/{repository}/actions/runs/{run_id}"
+    event_id = f"koyeb:{service}:attestation-refused:{deployment_id}:{run_id}"
+    if _sage_enabled():
+        safe_id = deployment_id if _safe_deployment(deployment_id) else "unknown"
+        event_id = f"koyeb:RAMS:attestation-refused:{safe_id}:{run_id}"
     event = {
-        "event_id": f"koyeb:{service}:attestation-refused:{deployment_id}:{run_id}",
+        "event_id": event_id,
         "source": "koyeb_deployment_watcher",
         "service": os.getenv("SERVICE_DISPLAY_NAME", service).strip() or "Koyeb service",
         "severity": "critical",
