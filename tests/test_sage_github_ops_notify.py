@@ -1,7 +1,6 @@
 """No-network acceptance for the dedicated RAMS GitHub SAGE identity."""
 import importlib.util
 import json
-import os
 from pathlib import Path
 from unittest.mock import MagicMock
 
