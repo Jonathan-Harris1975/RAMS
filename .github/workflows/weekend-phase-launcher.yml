@@ -4,8 +4,6 @@ on:
   schedule:
     - cron: "0 15 * * 6"
     - cron: "0 14 * * 6"
-    - cron: "0 18 1 * *"
-    - cron: "0 17 1 * *"
   workflow_dispatch:
     inputs:
       phase:
@@ -15,7 +13,6 @@ on:
         type: choice
         options:
           - ci
-          - dast
           - council
 
 permissions:
@@ -45,7 +42,6 @@ jobs:
             phase="$MANUAL_PHASE"
             case "$phase" in
               ci) workflow="ci.yml" ;;
-              dast) workflow="dast.yml" ;;
               council) workflow="council.yml" ;;
               *) echo "::error::Unsupported phase $phase"; exit 1 ;;
             esac
@@ -56,8 +52,6 @@ jobs:
             case "${SCHEDULE_EXPR}:${london_offset}" in
               "0 14 * * 6:+0100"|"0 15 * * 6:+0000")
                 phase="ci"; workflow="ci.yml" ;;
-              "0 17 1 * *:+0100"|"0 18 1 * *:+0000")
-                phase="dast"; workflow="dast.yml" ;;
             esac
           fi
           if [ -z "$phase" ]; then
@@ -83,7 +77,8 @@ jobs:
           set -euo pipefail
           workflows=("$WORKFLOW")
           if [ "$PHASE" = "ci" ]; then
-            workflows+=("codeql.yml" "security.yml")
+            gh workflow run "$WORKFLOW" --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" -f private_security_scan=true
+            workflows=("codeql.yml" "security.yml")
           fi
           for workflow in "${workflows[@]}"; do
             gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH"
@@ -93,6 +88,6 @@ jobs:
         if: always()
         run: |
           echo "CI: Sat 15:00–Sat 17:30"
-          echo "DAST: monthly on the 1st at 18:00 Europe/London"
+          echo "Private API/ZAP security: included in the weekly CI dispatch"
           echo "Repository Council: on demand (Run workflow → phase=council)"
           echo "Weekend operating envelope: Friday 20:00 to Monday 04:00 Europe/London"
