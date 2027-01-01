@@ -80,7 +80,11 @@ def test_ambiguous_or_invalid_receipt_never_uses_direct_fallback(monkeypatch, re
 ])
 def test_missing_or_reused_credential_never_contacts_provider(monkeypatch, overrides):
     monkeypatch.setattr(httpx, "Client", lambda **_: pytest.fail("unexpected provider call"))
-    assert website_release_sha(settings(**overrides)) is None
+    if "rams_website_egress_caller_token" in overrides:
+        cfg = settings().model_copy(update=overrides)
+    else:
+        cfg = settings(**overrides)
+    assert website_release_sha(cfg) is None
 
 
 def test_transport_timeout_does_not_replay_or_fall_back(monkeypatch):

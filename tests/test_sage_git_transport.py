@@ -40,8 +40,9 @@ def test_exact_profile_hardened_git_env_and_local_config(tmp_path):
 
 
 def test_selected_git_denies_provider_key_and_wrong_repo():
+    base = cfg()
     with pytest.raises(ValueError):
-        sage_git_profile(cfg(rms_github_token="provider"), "content")
+        sage_git_profile(base.model_copy(update={"rms_github_token": "provider"}), "content")
     with pytest.raises(ValueError):
         sage_git_profile(cfg(rms_aims_repo_url="https://github.com/other/repo"), "content")
     with pytest.raises(ValueError):

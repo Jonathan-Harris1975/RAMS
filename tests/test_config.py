@@ -244,7 +244,12 @@ def test_git_sage_does_not_skip_github_token_when_github_is_legacy() -> None:
     with patch.dict(os.environ, env, clear=True):
         with pytest.raises(ConfigurationError) as exc_info:
             Settings()
-    assert "RMS_GITHUB_TOKEN/GITHUB_TOKEN" in str(exc_info.value)
+    message = str(exc_info.value)
+    # The github token gate and the stricter all-SAGE push rule both reject
+    # this configuration; never allow startup without a usable GitHub identity.
+    assert "RMS_GITHUB_TOKEN/GITHUB_TOKEN" in message or (
+        "git/github/r2 egress must all be SAGE when push is enabled" in message
+    )
 
 
 def test_github_sage_identity_is_accepted_without_legacy_token() -> None:
@@ -253,10 +258,12 @@ def test_github_sage_identity_is_accepted_without_legacy_token() -> None:
         RMS_CREATE_PR="true",
         RAMS_GIT_EGRESS_MODE="sage",
         RAMS_GITHUB_EGRESS_MODE="sage",
+        RAMS_R2_EGRESS_MODE="sage",
         RAMS_GIT_CREATION_ENABLED="true",
         RAMS_GIT_READ_CALLER_TOKEN="r" * 43,
         RAMS_GIT_WRITE_CALLER_TOKEN="w" * 43,
         RAMS_GITHUB_EGRESS_CALLER_TOKEN="g" * 43,
+        RAMS_R2_EGRESS_CALLER_TOKEN="q" * 43,
         RMS_WEBSITE_REPO_URL="https://github.com/example/site.git",
         RMS_AIMS_REPO_URL="https://github.com/example/aims.git",
     )

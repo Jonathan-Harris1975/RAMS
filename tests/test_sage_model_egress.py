@@ -54,8 +54,9 @@ async def test_async_uses_same_route_and_no_retry_on_uncertain():
 
 def test_unapproved_model_and_secret_reuse_denied():
     assert not sage_model_configured(settings(openrouter_primary_model="other/model"))
-    assert not sage_model_configured(settings(openrouter_api_key="a"*43))
-    assert not sage_model_configured(settings(openrouter_api_key="different-key"))
+    base = settings()
+    assert not sage_model_configured(base.model_copy(update={"openrouter_api_key": "a" * 43}))
+    assert not sage_model_configured(base.model_copy(update={"openrouter_api_key": "different-key"}))
     assert not sage_model_configured(settings(rms_leanctx_api_key="different-key"))
     with pytest.raises(ModelError):
         ModelRouter(settings(openrouter_primary_model="other/model"))

@@ -25,11 +25,18 @@ def settings(**overrides):
 
 def test_default_off_and_wrong_tokens_never_contact_sage(monkeypatch):
     monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("unexpected request"))
-    for cfg in (settings(ops_alert_sage_enabled=False), settings(ops_alert_sage_enabled="malformed"),
-                settings(ops_alert_sage_token="{{ secret.RAMS_SAGE_OPS_EVENT_TOKEN }}"),
-                settings(ops_alert_sage_token="too-short"), settings(rms_github_token=TOKEN),
-                settings(ops_alert_webhook_token=TOKEN), settings(rms_api_key=TOKEN),
-                settings(rams_website_egress_caller_token=TOKEN)):
+    valid = settings()
+    configs = [
+        settings(ops_alert_sage_enabled=False),
+        settings(ops_alert_sage_enabled="malformed"),
+        valid.model_copy(update={"ops_alert_sage_token": "{{ secret.RAMS_SAGE_OPS_EVENT_TOKEN }}"}),
+        valid.model_copy(update={"ops_alert_sage_token": "too-short"}),
+        settings(rms_github_token=TOKEN),
+        settings(ops_alert_webhook_token=TOKEN),
+        settings(rms_api_key=TOKEN),
+        settings(rams_website_egress_caller_token=TOKEN),
+    ]
+    for cfg in configs:
         assert send_operational_event(cfg, EVENT) is False
     assert not send_operational_event(settings(), {**EVENT, "event_type": "other"})
     assert not send_operational_event(settings(), {**EVENT, "event_id": "github:other:1"})

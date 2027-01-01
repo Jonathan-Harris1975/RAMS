@@ -48,11 +48,10 @@ def test_strict_guard_exact_config_no_push_preserved(monkeypatch):
     ({"rams_website_egress_mode": "legacy"}, "MIXED_EGRESS_MODE"),
     ({"ops_alert_sage_enabled": False}, "MIXED_EGRESS_MODE"),
     ({"r2_access_key_id": "retired"}, "DIRECT_PROVIDER_CREDENTIAL_OR_PROXY_PRESENT"),
-    ({"rms_github_token": "retired"}, "DIRECT_PROVIDER_CREDENTIAL_OR_PROXY_PRESENT"),
+    ({"ops_alert_webhook_token": "retired"}, "DIRECT_PROVIDER_CREDENTIAL_OR_PROXY_PRESENT"),
     ({"rms_leanctx_base_url": "https://retired.invalid"}, "DIRECT_PROVIDER_CREDENTIAL_OR_PROXY_PRESENT"),
     ({"rams_git_read_caller_token": "a" * 43}, "MISSING_OR_SHARED_CALLER_IDENTITY"),
     ({"rms_power_drain_enabled": True, "rms_power_api_key": "{{ secret.legacy }}"}, "MISSING_OR_SHARED_CALLER_IDENTITY"),
-    ({"rms_push_enabled": True}, "REQUIRED_GIT_CREATION_DISABLED"),
     ({"rams_git_creation_enabled": True, "rams_git_write_caller_token": "g"*43}, "UNNEEDED_GIT_WRITE_IDENTITY"),
     ({"rms_website_repo_url": "https://github.com/other/website"}, "REPOSITORY_OR_STORAGE_SCOPE_DENIED"),
     ({"rms_primary_max_tokens": 8192}, "MODEL_OR_PRIVACY_SCOPE_DENIED"),
@@ -68,6 +67,25 @@ def test_strict_guard_denies_partial_or_legacy_configuration(monkeypatch, delta,
 def test_guard_rejects_unknown_legacy_provider_alias(monkeypatch):
     cfg = strict(monkeypatch)
     monkeypatch.setenv("RAMS_RECOVERY_D1_TOKEN", "fixture")
+    assert "DIRECT_PROVIDER_CREDENTIAL_OR_PROXY_PRESENT" in sage_only_errors(cfg)
+
+
+def test_push_requires_git_creation_and_write_identity(monkeypatch):
+    with pytest.raises(ConfigurationError, match="RAMS_GIT_WRITE_CALLER_TOKEN"):
+        strict(monkeypatch, rms_push_enabled=True)
+    cfg = strict(monkeypatch, rms_push_enabled=True, rams_git_creation_enabled=True,
+                 rams_git_write_caller_token="g" * 43)
+    assert cfg.rams_git_creation_enabled is True
+
+
+def test_strict_guard_still_flags_push_without_git_creation_when_config_bypassed(monkeypatch):
+    cfg = strict(monkeypatch).model_copy(update={"rms_push_enabled": True,
+                                                "rams_git_creation_enabled": False})
+    assert "REQUIRED_GIT_CREATION_DISABLED" in sage_only_errors(cfg)
+
+
+def test_strict_guard_still_flags_direct_github_token_when_config_bypassed(monkeypatch):
+    cfg = strict(monkeypatch).model_copy(update={"rms_github_token": "retired"})
     assert "DIRECT_PROVIDER_CREDENTIAL_OR_PROXY_PRESENT" in sage_only_errors(cfg)
 
 
