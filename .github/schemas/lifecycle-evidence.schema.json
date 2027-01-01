@@ -17,6 +17,7 @@
     "trivy_status",
     "codecov_status",
     "dast_status",
+    "private_api_security",
     "kilo_triggered",
     "kilo_trigger_reason",
     "repair_provider",
@@ -306,7 +307,8 @@
     "schema_version": {
       "enum": [
         1,
-        2
+        2,
+        3
       ]
     },
     "maintenance_events": {
