@@ -68,6 +68,21 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(boundary_only["boundary"], "pass")
         self.assertEqual(boundary_only["isolated_full_scan"], "unknown")
         self.assertEqual(boundary_only["evidence_run_id"], None)
+        # A newer boundary-pass/full-scan-fail observation must not be
+        # overwritten by an older passing run.
+        newest_failure = helpers["private_api_evidence_from_runs"](
+            sha, "Jonathan-Harris1975/RAMS", "main",
+            [run(53125020189, number=2), run(53125020190, number=3)],
+            lambda item: job("failure" if item["id"] == 53125020190 else "success"),
+        )
+        self.assertEqual(newest_failure["boundary"], "pass")
+        self.assertEqual(newest_failure["isolated_full_scan"], "fail")
+        self.assertEqual(newest_failure["evidence_run_id"], "53125020190")
+        with self.assertRaises(helpers["EvidenceUnavailable"]):
+            helpers["private_api_evidence_from_runs"](
+                sha, "Jonathan-Harris1975/RAMS", "main", [run(53125020191)],
+                lambda _item: {"jobs": [None]},
+            )
 
     def test_unknowns_are_not_green_and_no_secret_values_are_emitted(self):
         with tempfile.TemporaryDirectory() as d:
