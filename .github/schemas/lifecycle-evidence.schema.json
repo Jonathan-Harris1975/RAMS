@@ -17,6 +17,8 @@
     "trivy_status",
     "codecov_status",
     "dast_status",
+    "private_api_security",
+    "security_coverage_status",
     "kilo_triggered",
     "kilo_trigger_reason",
     "repair_provider",
@@ -251,6 +253,10 @@
         "deployment_status": {
           "type": "string",
           "minLength": 1
+        },
+        "security_coverage_status": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -394,9 +400,46 @@
           ]
         },
         "scope": {
-          "const": "isolated fixture; not live ingress evidence"
+          "type": "string",
+          "enum": [
+            "isolated fixture; not live ingress evidence",
+            "not collected"
+          ]
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "boundary",
+              "isolatedFullScan"
+            ],
+            "properties": {
+              "boundary": {
+                "const": "pass"
+              },
+              "isolatedFullScan": {
+                "const": "pass"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidenceRunId": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[0-9]+$"
+              },
+              "scope": {
+                "const": "isolated fixture; not live ingress evidence"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "security_coverage_status": {
+      "$ref": "#/$defs/status"
     }
   },
   "$defs": {
