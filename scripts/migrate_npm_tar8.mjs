@@ -9,7 +9,7 @@ import { join } from 'node:path'
 const root = process.argv[2]
 if (!root) throw new Error('Usage: node migrate_npm_tar8.mjs <npm root>')
 const version = path => JSON.parse(readFileSync(join(root, path), 'utf8')).version
-if (version('package.json') !== '11.19.1' || version('node_modules/tar/package.json') !== '8.1.5') {
+if (version('package.json') !== '11.19.1' || version('node_modules/tar/package.json') !== '8.2.3') {
   throw new Error('Refusing to patch any other npm/tar version')
 }
 const edits = [
