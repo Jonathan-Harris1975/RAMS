@@ -287,7 +287,7 @@ def collect_maintenance_operations(record, read=None):
     now = datetime.now(timezone.utc)
     observed = now.isoformat().replace("+00:00", "Z")
     beginning = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
-    record["schema_version"] = 2
+    record["schema_version"] = 3
     record["maintenance_events"] = []
     record["maintenance_collection"] = {"complete": False, "observed_at": observed,
         "cohort_start": beginning.isoformat().replace("+00:00", "Z"), "reason": "github_access_unavailable"}

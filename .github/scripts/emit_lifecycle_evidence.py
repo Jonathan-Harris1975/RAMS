@@ -386,12 +386,20 @@ def main() -> None:
     collect_maintenance_operations(record)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    coverage_status = security_coverage_status(record["dast_status"], record["private_api_security"])
+    dast_ok = record["dast_status"] == "pass" or (
+        record["dast_status"] == "not_applicable" and coverage_status == "pass"
+    )
+    complete = (
+        all(record[field] == "pass" for field in (
+            "ci_gate", "socket_status", "codeql_status", "gitleaks_status",
+            "trivy_status", "codecov_status", "deployment_status",
+        ))
+        and dast_ok
+    )
     print(json.dumps({"record": "written", "repository": args.repository,
                       "final_state": record["final_state"],
-                      "complete": all(record[field] == "pass" for field in (
-                          "ci_gate", "socket_status", "codeql_status", "gitleaks_status",
-                          "trivy_status", "codecov_status", "dast_status", "deployment_status",
-                      ))}))
+                      "complete": complete}))
 
 
 if __name__ == "__main__":
