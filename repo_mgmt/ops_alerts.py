@@ -42,7 +42,7 @@ def _send_sage_event(settings: Settings, event: dict[str, Any]) -> bool:
     token = _configured_runtime_secret(settings.ops_alert_sage_token)
     other_secrets = (settings.ops_alert_webhook_token, settings.rms_api_key,
                      settings.github_token_value, settings.openrouter_api_key,
-                     settings.rms_power_api_key, settings.r2_access_key_id, settings.r2_secret_access_key,
+                     settings.rms_power_api_key, settings.r2_access_key_id, settings.r2_secret_access_key, getattr(settings, "rams_r2_egress_caller_token", ""),
                      settings.rams_website_egress_caller_token, settings.rms_leanctx_api_key,
                      settings.rms_context_gateway_api_key)
     event_id = event.get("event_id")

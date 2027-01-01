@@ -17,6 +17,8 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, EndpointConnectionError
 
+from repo_mgmt.sage_r2_client import SageR2Client
+
 if TYPE_CHECKING:
     from repo_mgmt.config import Settings
 
@@ -53,6 +55,10 @@ class R2Client:
         """
         self._bucket_audits = cfg.r2_bucket_audits
         self._endpoint = cfg.r2_endpoint
+        self._sage = getattr(cfg, "rams_r2_egress_mode", "legacy") == "sage"
+        if self._sage:
+            self._client = SageR2Client(cfg)
+            return
         self._client = boto3.client(
             "s3",
             endpoint_url=cfg.r2_endpoint,
@@ -120,7 +126,8 @@ class R2Client:
         """Retrieve at most ``max_bytes`` and reject oversized R2 objects."""
         body_stream: object | None = None
         try:
-            response = self._client.get_object(Bucket=bucket, Key=key)
+            response = (self._client.get_object(Bucket=bucket, Key=key, MaxBytes=max_bytes)
+                        if getattr(self, "_sage", False) else self._client.get_object(Bucket=bucket, Key=key))
             content_length = response.get("ContentLength")
             body_stream = response["Body"]
             if isinstance(content_length, int) and content_length > max_bytes:
@@ -187,7 +194,7 @@ class R2Client:
         in-flight write failed. Only an explicit 412 means another claim won.
         """
         endpoint = urlsplit(self._endpoint)
-        if endpoint.scheme != "https" or not (endpoint.hostname or "").endswith(".r2.cloudflarestorage.com"):
+        if not getattr(self, "_sage", False) and (endpoint.scheme != "https" or not (endpoint.hostname or "").endswith(".r2.cloudflarestorage.com")):
             raise R2Error("Create-once admission requires the documented Cloudflare R2 endpoint")
         try:
             self._client.put_object(
@@ -207,7 +214,8 @@ class R2Client:
         """Read one small gate and its strong ETag; only NoSuchKey is absence."""
         stream = None
         try:
-            response = self._client.get_object(Bucket=bucket, Key=key)
+            response = (self._client.get_object(Bucket=bucket, Key=key, MaxBytes=4096)
+                        if getattr(self, "_sage", False) else self._client.get_object(Bucket=bucket, Key=key))
             stream = response["Body"]
             body = bytes(stream.read(4097))
             etag = response.get("ETag")
@@ -227,7 +235,7 @@ class R2Client:
     def write_power_gate(self, bucket: str, key: str, body: bytes, etag: str | None) -> bool:
         """Compare-and-set; never overwrite or retry as an unconditional write."""
         endpoint = urlsplit(self._endpoint)
-        if endpoint.scheme != "https" or not (endpoint.hostname or "").endswith(".r2.cloudflarestorage.com"):
+        if not getattr(self, "_sage", False) and (endpoint.scheme != "https" or not (endpoint.hostname or "").endswith(".r2.cloudflarestorage.com")):
             raise R2Error("Power gate requires Cloudflare R2")
         if etag is None:
             return self.put_object_if_absent(bucket, key, body)

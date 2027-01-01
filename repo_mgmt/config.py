@@ -87,6 +87,8 @@ class Settings(BaseSettings):
     r2_endpoint: str = "https://3fb60a7136e950a7ec74959b45e4635e.r2.cloudflarestorage.com"
     r2_access_key_id: str = ""
     r2_secret_access_key: str = ""
+    rams_r2_egress_mode: Literal["legacy", "sage"] = "legacy"
+    rams_r2_egress_caller_token: str = Field(default="", repr=False)
     r2_region: str = "auto"
     r2_bucket_audits: str = "audits"
     r2_public_base_url_audits: str = "https://pub-f6b6cfd7d07e46f695d08e4a8dc3bd6b.r2.dev"
@@ -418,6 +420,10 @@ class Settings(BaseSettings):
             "RMS_WEBSITE_REPO_PATH": self.rms_website_repo_path,
             "RMS_AIMS_REPO_PATH": self.aims_repo_path_value,
         }
+        if self.rams_r2_egress_mode == "sage":
+            for name in ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+                required.pop(name)
+            required["RAMS_R2_EGRESS_CALLER_TOKEN"] = self.rams_r2_egress_caller_token
         if self.rms_repo_bootstrap_enabled:
             required.update(
                 {

@@ -40,7 +40,7 @@ def website_release_sha(cfg: Settings) -> str | None:
     token = cfg.rams_website_egress_caller_token
     other_secrets = (cfg.ops_alert_webhook_token, cfg.ops_alert_sage_token, cfg.rms_api_key,
                      cfg.rms_power_api_key, cfg.github_token_value, cfg.openrouter_api_key,
-                     cfg.r2_access_key_id, cfg.r2_secret_access_key, cfg.rms_leanctx_api_key,
+                     cfg.r2_access_key_id, cfg.r2_secret_access_key, getattr(cfg, "rams_r2_egress_caller_token", ""), cfg.rms_leanctx_api_key,
                      cfg.rms_context_gateway_api_key)
     if not _TOKEN.fullmatch(token) or any(token == (other or "").strip() for other in other_secrets):
         return None

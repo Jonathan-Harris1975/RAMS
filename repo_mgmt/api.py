@@ -248,6 +248,9 @@ def _r2_configured(cfg: Settings | None) -> bool:
     """Return True when required R2 configuration values are present."""
     if cfg is None:
         return False
+    if cfg.rams_r2_egress_mode == "sage":
+        from repo_mgmt.sage_r2_client import sage_r2_configured
+        return sage_r2_configured(cfg)
     return all(
         [
             cfg.r2_endpoint.startswith(("http://", "https://")),
