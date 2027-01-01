@@ -140,6 +140,27 @@ def private_api_evidence_from_runs(target_sha, slug, branch, runs, jobs_for_run)
     return latest_observation or empty_private_api_security()
 
 
+def lifecycle_final_state(record, fields, security_status="unknown"):
+    """Keep lifecycle GREEN fail-closed across public or private security coverage."""
+    coverage = record.get("security_coverage_status", "unknown")
+    failed = [field for field in fields
+              if field != "dast_status" and record.get(field) == "fail"]
+    if security_status == "fail":
+        failed.append("Trivy, Gitleaks and actionlint")
+    record["failed_check"] = ", ".join(failed) or None
+    if failed:
+        record["final_state"] = "SERVICE_BLOCKED"
+        record["failure_class"] = "check_failed"
+    elif (all(record.get(field) == "pass" for field in fields if field != "dast_status")
+          and coverage == "pass"):
+        record["final_state"] = "GREEN"
+        record["failure_class"] = None
+    elif coverage == "running" or any(record.get(field) == "running" for field in fields):
+        record["final_state"] = "RECOVERING"
+        record["failure_class"] = "incomplete_evidence"
+    return record["final_state"]
+
+
 def collect_current_evidence(record):
     """Read exact-current-head metadata; unavailable evidence stays unknown."""
     slug = os.environ.get("GITHUB_REPOSITORY", "")
@@ -325,23 +346,7 @@ def collect_current_evidence(record):
     record["deployed_sha"] = record["head_sha"] if record["deployment_status"] == "pass" else None
     record["deployment_verified"] = record["deployment_status"] == "pass"
     record["security_coverage_status"] = security_coverage_status(record["dast_status"], record["private_api_security"])
-    coverage_status = record["security_coverage_status"]
-    failed = [field for field in fields if field != "dast_status" and record[field] == "fail"]
-    if coverage_status == "fail":
-        failed.append("security_coverage")
-    if security_status == "fail":
-        failed.append("Trivy, Gitleaks and actionlint")
-    record["failed_check"] = ", ".join(failed) or None
-    if failed:
-        record["final_state"] = "SERVICE_BLOCKED"
-        record["failure_class"] = "check_failed"
-    elif (all(record[field] == "pass" for field in fields if field != "dast_status")
-          and coverage_status == "pass"):
-        record["final_state"] = "GREEN"
-        record["failure_class"] = None
-    elif coverage_status == "running" or any(record[field] == "running" for field in fields):
-        record["final_state"] = "RECOVERING"
-        record["failure_class"] = "incomplete_evidence"
+    lifecycle_final_state(record, fields, security_status)
 
 
 def main() -> None:
