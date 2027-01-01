@@ -40,7 +40,7 @@ def _read_main(cfg: Settings, repository: str) -> str | None:
         response = request(cfg.rams_github_egress_caller_token, "GET", f"/repos/{repository}/commits/main",
                            timeout=cfg.rms_github_api_timeout_seconds)
         data = response.json() if response.status_code == 200 else None
-        sha = data.get("sha") if isinstance(data, dict) and set(data) == {"sha"} else None
+        sha = data.get("sha") if isinstance(data, dict) else None
         return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
     except Exception:
         return None
@@ -51,12 +51,14 @@ def _read_ref(cfg: Settings, repository: str, branch: str) -> str | None:
         response = request(cfg.rams_github_egress_caller_token, "GET",
                            f"/repos/{repository}/git/ref/heads/{branch}", timeout=cfg.rms_github_api_timeout_seconds)
         data = response.json() if response.status_code == 200 else None
-        if not isinstance(data, dict) or set(data) != {"ref", "object"} or data["ref"] != "refs/heads/" + branch:
+        if not isinstance(data, dict):
             return None
-        obj = data["object"]
-        if not isinstance(obj, dict) or set(obj) != {"type", "sha"} or obj["type"] != "commit":
+        if data.get("ref") != "refs/heads/" + branch:
             return None
-        sha = obj["sha"]
+        obj = data.get("object")
+        if not isinstance(obj, dict) or obj.get("type") != "commit":
+            return None
+        sha = obj.get("sha")
         return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
     except Exception:
         return None

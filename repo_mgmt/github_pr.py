@@ -200,9 +200,11 @@ def create_or_get_pull_request(
         "X-GitHub-Api-Version": "2026-03-10",
         "User-Agent": "RAMS/1.1",
     }
-    owns_client = client is None
-    http = client or (httpx.Client(timeout=timeout_seconds, follow_redirects=False, trust_env=False) if sage_token is not None
-                      else httpx.Client(timeout=timeout_seconds, headers=headers, follow_redirects=False))
+    owns_client = client is None or sage_token is not None
+    if sage_token is not None:
+        http = httpx.Client(timeout=timeout_seconds, follow_redirects=False, trust_env=False)
+    else:
+        http = client or httpx.Client(timeout=timeout_seconds, headers=headers, follow_redirects=False)
     def resolved(payload: dict[str, object], *, created: bool) -> PullRequestResult:
         result = _to_result(payload, created=created)
         if sage_token is not None and (result.base != base_branch or result.head != head_branch

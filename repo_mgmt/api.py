@@ -524,7 +524,7 @@ def _dependency_details() -> dict[str, object]:
     github_write_ready = True
     if cfg is not None and (cfg.rms_push_enabled or cfg.rms_create_pr):
         github_write_ready = bool(
-            (_usable_secret(cfg.github_token_value) or cfg.rams_git_egress_mode == "sage")
+            (_usable_secret(cfg.github_token_value) or cfg.rams_github_egress_mode == "sage")
             and _usable_secret(cfg.rms_website_repo_url)
             and _usable_secret(cfg.rms_aims_repo_url)
             and cfg.rms_github_api_base.startswith("https://")
