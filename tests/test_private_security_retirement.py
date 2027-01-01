@@ -114,7 +114,8 @@ def test_private_security_fails_when_unauthorised_read_accepted(monkeypatch):
 def test_council_requires_exact_main_private_replacement_evidence():
     council = (ROOT / ".github/workflows/council.yml").read_text()
     assert '.head_sha == $target' in council
-    assert 'select(.name == "Docker runtime and API smoke" and .conclusion == "success")' in council
+    assert 'select(.name == "Docker runtime and API smoke")' in council
+    assert 'if [ "$contract" = "success" ] && [ "$scan" = "failure" ]' in council
     assert 'Boot API and verify isolated private security boundary' in council
     assert 'Run isolated ZAP full scan' in council
     assert 'Exact-main private application/API security evidence missing' in council
@@ -124,7 +125,9 @@ def test_council_requires_exact_main_private_replacement_evidence():
 @pytest.mark.parametrize(("scan", "scan_sha", "expected"), (
     ("success", "a" * 40, "READY_FOR_COUNCIL_ACCEPTANCE"),
     ("skipped", "a" * 40, "NOT_READY"),
+    ("failure", "a" * 40, "NOT_READY"),
     ("success", "b" * 40, "NOT_READY"),
+    ("failure", "b" * 40, "NOT_READY"),
 ))
 def test_council_execution_rejects_missing_or_stale_scan(tmp_path, scan, scan_sha, expected):
     import json
@@ -179,7 +182,10 @@ else:
     assert report["disposition"] == expected, result.stdout + result.stderr
     assert report["evidence"]["dast"] == "DAST_DISABLED"
     assert report["evidence"]["privateApiSecurity"]["boundary"] == "success"
-    assert report["evidence"]["privateApiSecurity"]["isolatedFullScan"] == (
-        "success" if expected == "READY_FOR_COUNCIL_ACCEPTANCE" else "missing"
+    expected_scan = (
+        "success" if expected == "READY_FOR_COUNCIL_ACCEPTANCE"
+        else "failure" if scan == "failure" and scan_sha == target
+        else "missing"
     )
+    assert report["evidence"]["privateApiSecurity"]["isolatedFullScan"] == expected_scan
     assert result.returncode == (0 if expected == "READY_FOR_COUNCIL_ACCEPTANCE" else 1)

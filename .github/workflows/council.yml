@@ -123,13 +123,18 @@ jobs:
             while read -r ci_run; do
               [ -n "$ci_run" ] || continue
               jobs="$(gh api --paginate "repos/${REPO}/actions/runs/${ci_run}/jobs?per_page=100" | jq -s 'map(.jobs) | add')" || continue
-              contract="$(jq -r '[.[] | select(.name == "Docker runtime and API smoke" and .conclusion == "success") | .steps[] | select(.name == "Boot API and verify isolated private security boundary") | .conclusion] | last // "missing"' <<< "$jobs")"
-              scan="$(jq -r '[.[] | select(.name == "Docker runtime and API smoke" and .conclusion == "success") | .steps[] | select(.name == "Run isolated ZAP full scan") | .conclusion] | last // "missing"' <<< "$jobs")"
-              if [ "$contract" = "success" ]; then private_contract="success"; fi
-              if [ "$contract" = "success" ] && [ "$scan" = "success" ]; then
-                private_scan="success"; private_run="$ci_run"; break
+              contract="$(jq -r '[.[] | select(.name == "Docker runtime and API smoke") | .steps[] | select(.name == "Boot API and verify isolated private security boundary") | .conclusion] | last // "missing"' <<< "$jobs")"
+              scan="$(jq -r '[.[] | select(.name == "Docker runtime and API smoke") | .steps[] | select(.name == "Run isolated ZAP full scan") | .conclusion] | last // "missing"' <<< "$jobs")"
+              if [ "$contract" = "success" ] && [ "$scan" = "failure" ]; then
+                private_contract="success"; private_scan="failure"; private_run="$ci_run"; break
               fi
-            done < <(jq -r --arg target "$TARGET_SHA" '[.[] | select(.head_sha == $target and .name == "CI" and .event != "pull_request" and .status == "completed" and .conclusion == "success")] | sort_by(.run_number,.run_attempt) | reverse | .[:10] | .[].id' <<< "$runs")
+              if [ "$contract" = "success" ] && [ "$scan" = "success" ]; then
+                private_contract="success"; private_scan="success"; private_run="$ci_run"; break
+              fi
+              if [ "$contract" = "success" ] && [ "$private_contract" != "success" ]; then
+                private_contract="success"; private_run="$ci_run"
+              fi
+            done < <(jq -r --arg target "$TARGET_SHA" '[.[] | select(.head_sha == $target and .name == "CI" and .event != "pull_request" and .status == "completed")] | sort_by(.run_number,.run_attempt) | reverse | .[:10] | .[].id' <<< "$runs")
             evidence="$(jq --arg contract "$private_contract" --arg scan "$private_scan" --arg run "$private_run" '.privateApiSecurity={boundary:$contract,isolatedFullScan:$scan,evidenceRunId:$run,scope:"isolated fixture; not live ingress evidence"}' <<< "$evidence")"
             if [ "$private_contract" != "success" ] || [ "$private_scan" != "success" ]; then
               failures="$(jq '. + ["Exact-main private application/API security evidence missing; run CI with private_security_scan=true."]' <<< "$failures")"
