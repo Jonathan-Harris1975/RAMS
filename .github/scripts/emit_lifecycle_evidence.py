@@ -22,6 +22,13 @@ FIELDS = [
     "merged", "deployment_status", "deployed_sha", "deployment_verified",
     "human_hold", "failure_class", "final_state", "started_at", "completed_at",
 ]
+# Security coverage is folded into security_coverage_status, so dast_status is
+# deliberately excluded from the GREEN/complete tuple. Keeping one tuple here
+# prevents lifecycle_complete and lifecycle_final_state from drifting apart.
+STATUS_FIELDS = (
+    "ci_gate", "socket_status", "codeql_status", "gitleaks_status",
+    "trivy_status", "codecov_status", "security_coverage_status", "deployment_status",
+)
 
 def iso(value: str | None) -> str | None:
     if not value:
@@ -141,28 +148,23 @@ def private_api_evidence_from_runs(target_sha, slug, branch, runs, jobs_for_run)
 
 
 def lifecycle_complete(record):
-    return all(record.get(field) == "pass" for field in (
-        "ci_gate", "socket_status", "codeql_status", "gitleaks_status",
-        "trivy_status", "codecov_status", "security_coverage_status", "deployment_status",
-    ))
+    return all(record.get(field) == "pass" for field in STATUS_FIELDS)
 
 
-def lifecycle_final_state(record, fields, security_status="unknown"):
+def lifecycle_final_state(record, security_status="unknown"):
     """Keep lifecycle GREEN fail-closed across public or private security coverage."""
     coverage = record.get("security_coverage_status", "unknown")
-    failed = [field for field in fields
-              if field != "dast_status" and record.get(field) == "fail"]
+    failed = [field for field in STATUS_FIELDS if record.get(field) == "fail"]
     if security_status == "fail":
         failed.append("Trivy, Gitleaks and actionlint")
     record["failed_check"] = ", ".join(failed) or None
     if failed:
         record["final_state"] = "SERVICE_BLOCKED"
         record["failure_class"] = "check_failed"
-    elif (all(record.get(field) == "pass" for field in fields if field != "dast_status")
-          and coverage == "pass"):
+    elif all(record.get(field) == "pass" for field in STATUS_FIELDS) and coverage == "pass":
         record["final_state"] = "GREEN"
         record["failure_class"] = None
-    elif coverage == "running" or any(record.get(field) == "running" for field in fields):
+    elif coverage == "running" or any(record.get(field) == "running" for field in STATUS_FIELDS):
         record["final_state"] = "RECOVERING"
         record["failure_class"] = "incomplete_evidence"
     return record["final_state"]
@@ -353,7 +355,7 @@ def collect_current_evidence(record):
     record["deployed_sha"] = record["head_sha"] if record["deployment_status"] == "pass" else None
     record["deployment_verified"] = record["deployment_status"] == "pass"
     record["security_coverage_status"] = security_coverage_status(record["dast_status"], record["private_api_security"])
-    lifecycle_final_state(record, fields, security_status)
+    lifecycle_final_state(record, security_status)
 
 
 def main() -> None:

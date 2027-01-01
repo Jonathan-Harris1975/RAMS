@@ -127,6 +127,7 @@ def test_council_requires_exact_main_private_replacement_evidence():
     ("skipped", "a" * 40, "NOT_READY"),
     ("failure", "a" * 40, "NOT_READY"),
     ("success", "b" * 40, "NOT_READY"),
+    ("failure", "b" * 40, "NOT_READY"),
 ))
 def test_council_execution_rejects_missing_or_stale_scan(tmp_path, scan, scan_sha, expected):
     import json

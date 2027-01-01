@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import jsonschema
+
 SCRIPT = Path(__file__).with_name("emit_lifecycle_evidence.py")
 
 
@@ -29,13 +31,33 @@ class EvidenceTests(unittest.TestCase):
         record["dast_status"] = "not_applicable"
         record["security_coverage_status"] = "pass"
         record["final_state"] = "UNKNOWN"
-        self.assertEqual(helpers["lifecycle_final_state"](record, fields), "GREEN")
+        self.assertEqual(helpers["lifecycle_final_state"](record), "GREEN")
         self.assertTrue(helpers["lifecycle_complete"](record))
         missing = {**record, "security_coverage_status": "unknown", "final_state": "UNKNOWN"}
-        self.assertEqual(helpers["lifecycle_final_state"](missing, fields), "UNKNOWN")
+        self.assertEqual(helpers["lifecycle_final_state"](missing), "UNKNOWN")
         self.assertFalse(helpers["lifecycle_complete"](missing))
         failed_scan = {**record, "security_coverage_status": "fail", "final_state": "UNKNOWN"}
-        self.assertEqual(helpers["lifecycle_final_state"](failed_scan, fields), "SERVICE_BLOCKED")
+        self.assertEqual(helpers["lifecycle_final_state"](failed_scan), "SERVICE_BLOCKED")
+
+    def test_lifecycle_complete_matches_persisted_final_state(self):
+        helpers = runpy.run_path(str(SCRIPT))
+        base = {field: "pass" for field in helpers["STATUS_FIELDS"]}
+        base.update({"dast_status": "not_applicable", "final_state": "UNKNOWN"})
+        cases = [
+            base,
+            {**base, "socket_status": "fail"},
+            {**base, "security_coverage_status": "unknown"},
+            {**base, "security_coverage_status": "running"},
+            {**base, "dast_status": "fail", "security_coverage_status": "fail"},
+            {**base, "codecov_status": "running"},
+        ]
+        for record in cases:
+            helpers["lifecycle_final_state"](record)
+            self.assertEqual(
+                helpers["lifecycle_complete"](record),
+                record["final_state"] == "GREEN",
+                record,
+            )
 
     def test_private_evidence_does_not_fall_back_past_newer_scan_failure(self):
         helpers = runpy.run_path(str(SCRIPT))
@@ -141,6 +163,40 @@ class EvidenceTests(unittest.TestCase):
             self.assertTrue(set(schema["required"]).issubset(row))
             self.assertTrue(set(row).issubset(schema["properties"]))
             self.assertEqual(row["schema_version"], 2)
+            jsonschema.validate(row, schema)
+
+            passing_private = {
+                "boundary": "pass",
+                "isolatedFullScan": "pass",
+                "evidenceRunId": "53125020189",
+                "scope": "isolated fixture; not live ingress evidence",
+            }
+            jsonschema.validate({**row, "private_api_security": passing_private}, schema)
+
+            invalid_private = {
+                "passing_scan_without_run_id": {
+                    "boundary": "pass",
+                    "isolatedFullScan": "pass",
+                    "evidenceRunId": None,
+                    "scope": "isolated fixture; not live ingress evidence",
+                },
+                "not_collected_with_run_id": {
+                    "boundary": "unknown",
+                    "isolatedFullScan": "unknown",
+                    "evidenceRunId": "53125020189",
+                    "scope": "not collected",
+                },
+                "isolated_with_non_numeric_run_id": {
+                    "boundary": "unknown",
+                    "isolatedFullScan": "unknown",
+                    "evidenceRunId": "not-a-run-id",
+                    "scope": "isolated fixture; not live ingress evidence",
+                },
+            }
+            for name, private in invalid_private.items():
+                with self.subTest(case=name):
+                    with self.assertRaises(jsonschema.ValidationError):
+                        jsonschema.validate({**row, "private_api_security": private}, schema)
             self.assertEqual(row["maintenance_events"], [])
             self.assertFalse(row["maintenance_collection"]["complete"])
 
