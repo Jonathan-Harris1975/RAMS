@@ -83,39 +83,40 @@ def security_coverage_status(repository, dast_enabled, dast_status, private_evid
 
 
 def private_api_evidence_from_runs(target_sha, slug, branch, runs, jobs_for_run):
-    """Select exact-main successful CI evidence; never borrow another revision."""
+    """Use the newest exact-main successful CI observation; never fall back past it."""
+    if not isinstance(runs, list) or any(not isinstance(row, dict) for row in runs):
+        raise EvidenceUnavailable()
     rows = [row for row in runs if row.get("head_sha") == target_sha
             and row.get("head_branch") == branch
-            and row.get("head_repository", {}).get("full_name") == slug
+            and isinstance(row.get("head_repository"), dict)
+            and row["head_repository"].get("full_name") == slug
             and str(row.get("path", "")).split("@", 1)[0] == ".github/workflows/ci.yml"
             and row.get("event") != "pull_request"
             and row.get("status") == "completed" and row.get("conclusion") == "success"]
     rows = sorted(rows, key=lambda row: (int(row.get("run_number") or 0),
                    int(row.get("run_attempt") or 0), int(row.get("id") or 0)), reverse=True)[:10]
-    boundary_status = "unknown"
-    scan_status = "unknown"
-    for run in rows:
-        payload = jobs_for_run(run)
-        jobs = payload.get("jobs")
-        if not isinstance(jobs, list) or len(jobs) >= 100:
-            raise EvidenceUnavailable()
-        matching = [job for job in jobs if job.get("name") == "Docker runtime and API smoke"
-                    and job.get("head_sha") == target_sha]
-        job = max(matching, key=lambda item: int(item.get("id") or 0), default=None)
-        if result_status(job) != "pass":
-            continue
-        steps = job.get("steps", [])
-        boundary = result_status(next((item for item in steps
-            if item.get("name") == "Boot API and verify isolated private security boundary"), None))
-        scan = result_status(next((item for item in steps
-            if item.get("name") == "Run isolated ZAP full scan"), None))
-        if boundary == "pass":
-            boundary_status = "pass"
-        if boundary == "pass" and scan == "pass":
-            return private_api_security_status(boundary, scan, run.get("id"))
-        if scan == "fail":
-            scan_status = "fail"
-    return private_api_security_status(boundary_status, scan_status)
+    if not rows:
+        return private_api_security_status("unknown", "unknown")
+    run = rows[0]
+    payload = jobs_for_run(run)
+    if not isinstance(payload, dict):
+        raise EvidenceUnavailable()
+    jobs = payload.get("jobs")
+    if not isinstance(jobs, list) or len(jobs) >= 100 or any(not isinstance(job, dict) for job in jobs):
+        raise EvidenceUnavailable()
+    matching = [job for job in jobs if job.get("name") == "Docker runtime and API smoke"
+                and job.get("head_sha") == target_sha]
+    job = max(matching, key=lambda item: int(item.get("id") or 0), default=None)
+    if result_status(job) != "pass":
+        return private_api_security_status("unknown", "unknown", run.get("id"))
+    steps = job.get("steps", [])
+    if not isinstance(steps, list) or any(not isinstance(item, dict) for item in steps):
+        raise EvidenceUnavailable()
+    boundary = result_status(next((item for item in steps
+        if item.get("name") == "Boot API and verify isolated private security boundary"), None))
+    scan = result_status(next((item for item in steps
+        if item.get("name") == "Run isolated ZAP full scan"), None))
+    return private_api_security_status(boundary, scan, run.get("id"))
 
 
 def collect_current_evidence(record):
