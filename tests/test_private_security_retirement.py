@@ -181,7 +181,10 @@ else:
     assert report["disposition"] == expected, result.stdout + result.stderr
     assert report["evidence"]["dast"] == "DAST_DISABLED"
     assert report["evidence"]["privateApiSecurity"]["boundary"] == "success"
-    assert report["evidence"]["privateApiSecurity"]["isolatedFullScan"] == (
-        "success" if expected == "READY_FOR_COUNCIL_ACCEPTANCE" else "missing"
+    expected_scan = (
+        "success" if expected == "READY_FOR_COUNCIL_ACCEPTANCE"
+        else "failure" if scan == "failure" and scan_sha == target
+        else "missing"
     )
+    assert report["evidence"]["privateApiSecurity"]["isolatedFullScan"] == expected_scan
     assert result.returncode == (0 if expected == "READY_FOR_COUNCIL_ACCEPTANCE" else 1)
