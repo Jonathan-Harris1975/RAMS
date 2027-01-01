@@ -68,7 +68,7 @@ def private_api_security_status(boundary, full_scan, evidence_run_id=None):
         "boundary": boundary if boundary in STATUSES else "unknown",
         "isolated_full_scan": full_scan if full_scan in STATUSES else "unknown",
         "evidence_run_id": str(evidence_run_id) if evidence_run_id is not None else None,
-        "scope": "isolated fixture; not live ingress evidence",
+        "scope": ("isolated fixture; not live ingress evidence" if evidence_run_id is not None else "not collected"),
     }
 
 
