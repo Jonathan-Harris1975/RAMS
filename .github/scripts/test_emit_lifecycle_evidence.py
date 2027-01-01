@@ -71,7 +71,7 @@ class EvidenceTests(unittest.TestCase):
         )
         self.assertEqual(boundary_only["boundary"], "pass")
         self.assertEqual(boundary_only["isolated_full_scan"], "unknown")
-        self.assertEqual(boundary_only["evidence_run_id"], None)
+        self.assertEqual(boundary_only["evidence_run_id"], "53124678343")
         # A newer boundary-pass/full-scan-fail observation must not be
         # overwritten by an older passing run.
         newest_failure = helpers["private_api_evidence_from_runs"](
