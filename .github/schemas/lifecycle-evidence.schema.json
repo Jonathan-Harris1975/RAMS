@@ -130,7 +130,10 @@
         },
         "scope": {
           "type": "string",
-          "minLength": 1
+          "enum": [
+            "isolated fixture; not live ingress evidence",
+            "not collected"
+          ]
         }
       },
       "allOf": [
