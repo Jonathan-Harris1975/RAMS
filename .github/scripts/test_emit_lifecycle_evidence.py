@@ -22,6 +22,19 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(helpers["security_coverage_status"]("not_applicable", failed), "fail")
         self.assertEqual(helpers["security_coverage_status"]("pass", untraceable), "pass")
 
+        fields = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status",
+                  "trivy_status", "codecov_status", "security_coverage_status",
+                  "dast_status", "deployment_status")
+        record = {field: "pass" for field in fields}
+        record["dast_status"] = "not_applicable"
+        record["security_coverage_status"] = "pass"
+        record["final_state"] = "UNKNOWN"
+        self.assertEqual(helpers["lifecycle_final_state"](record, fields), "GREEN")
+        missing = {**record, "security_coverage_status": "unknown", "final_state": "UNKNOWN"}
+        self.assertEqual(helpers["lifecycle_final_state"](missing, fields), "UNKNOWN")
+        failed_scan = {**record, "security_coverage_status": "fail", "final_state": "UNKNOWN"}
+        self.assertEqual(helpers["lifecycle_final_state"](failed_scan, fields), "SERVICE_BLOCKED")
+
     def test_private_evidence_does_not_fall_back_past_newer_scan_failure(self):
         helpers = runpy.run_path(str(SCRIPT))
         sha = "a" * 40
