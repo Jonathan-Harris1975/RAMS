@@ -435,6 +435,46 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "required": [
+              "scope"
+            ],
+            "properties": {
+              "scope": {
+                "const": "not collected"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidenceRunId": {
+                "const": null
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "scope"
+            ],
+            "properties": {
+              "scope": {
+                "const": "isolated fixture; not live ingress evidence"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidenceRunId": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[0-9]+$"
+              }
+            }
+          }
         }
       ]
     },
