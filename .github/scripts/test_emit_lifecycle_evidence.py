@@ -22,6 +22,10 @@ class EvidenceTests(unittest.TestCase):
         )
         self.assertEqual(complete["evidence_run_id"], "53125020189")
         self.assertEqual(complete["scope"], "isolated fixture; not live ingress evidence")
+        untraceable = helpers["private_api_security_status"]("pass", "pass")
+        self.assertEqual(
+            helpers["security_coverage_status"]("RAMS", False, "unknown", untraceable), "unknown"
+        )
         self.assertEqual(
             helpers["security_coverage_status"]("RAMS", False, "unknown",
                 helpers["private_api_security_status"]("fail", "pass")), "fail"
