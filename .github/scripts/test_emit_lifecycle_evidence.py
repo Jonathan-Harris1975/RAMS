@@ -30,8 +30,10 @@ class EvidenceTests(unittest.TestCase):
         record["security_coverage_status"] = "pass"
         record["final_state"] = "UNKNOWN"
         self.assertEqual(helpers["lifecycle_final_state"](record, fields), "GREEN")
+        self.assertTrue(helpers["lifecycle_complete"](record))
         missing = {**record, "security_coverage_status": "unknown", "final_state": "UNKNOWN"}
         self.assertEqual(helpers["lifecycle_final_state"](missing, fields), "UNKNOWN")
+        self.assertFalse(helpers["lifecycle_complete"](missing))
         failed_scan = {**record, "security_coverage_status": "fail", "final_state": "UNKNOWN"}
         self.assertEqual(helpers["lifecycle_final_state"](failed_scan, fields), "SERVICE_BLOCKED")
 
