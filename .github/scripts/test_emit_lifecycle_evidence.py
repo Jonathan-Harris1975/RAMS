@@ -10,6 +10,65 @@ SCRIPT = Path(__file__).with_name("emit_lifecycle_evidence.py")
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_private_scan_requires_boundary_and_full_scan(self):
+        helpers = runpy.run_path(str(SCRIPT))
+        private = helpers["private_api_security_status"]("pass", "unknown", 53124678343)
+        self.assertEqual(
+            helpers["security_coverage_status"]("RAMS", False, "unknown", private), "unknown"
+        )
+        complete = helpers["private_api_security_status"]("pass", "pass", 53125020189)
+        self.assertEqual(
+            helpers["security_coverage_status"]("RAMS", False, "unknown", complete), "pass"
+        )
+        self.assertEqual(complete["evidence_run_id"], "53125020189")
+        self.assertEqual(complete["scope"], "isolated fixture; not live ingress evidence")
+        self.assertEqual(
+            helpers["security_coverage_status"]("RAMS", False, "unknown",
+                helpers["private_api_security_status"]("fail", "pass")), "fail"
+        )
+        self.assertEqual(
+            helpers["security_coverage_status"]("HIVE-UI", False, "unknown", complete), "unknown"
+        )
+        self.assertEqual(
+            helpers["security_coverage_status"]("RAMS", True, "unknown", complete), "unknown"
+        )
+        self.assertEqual(
+            helpers["security_coverage_status"]("RAMS", True, "pass", complete), "pass"
+        )
+
+    def test_private_evidence_is_exact_sha_and_excludes_pull_requests(self):
+        helpers = runpy.run_path(str(SCRIPT))
+        sha = "a" * 40
+        def run(run_id, head_sha=sha, event="workflow_dispatch", number=1):
+            return {"id": run_id, "head_sha": head_sha, "head_branch": "main",
+                    "head_repository": {"full_name": "Jonathan-Harris1975/RAMS"},
+                    "path": ".github/workflows/ci.yml", "event": event,
+                    "status": "completed", "conclusion": "success", "run_number": number}
+        def job(scan):
+            return {"jobs": [{"id": 9, "head_sha": sha,
+                "name": "Docker runtime and API smoke", "status": "completed", "conclusion": "success",
+                "steps": [
+                    {"name": "Boot API and verify isolated private security boundary",
+                     "status": "completed", "conclusion": "success"},
+                    {"name": "Run isolated ZAP full scan", "status": "completed", "conclusion": scan},
+                ]}]}
+        selected = helpers["private_api_evidence_from_runs"](
+            sha, "Jonathan-Harris1975/RAMS", "main",
+            [run(53124678343, number=1), run(53125020189, number=2),
+             run(53199999999, head_sha="b" * 40, number=3),
+             run(53199999998, event="pull_request", number=4)],
+            lambda item: job("skipped" if item["id"] == 53124678343 else "success"),
+        )
+        self.assertEqual(selected["boundary"], "pass")
+        self.assertEqual(selected["isolated_full_scan"], "pass")
+        self.assertEqual(selected["evidence_run_id"], "53125020189")
+        boundary_only = helpers["private_api_evidence_from_runs"](
+            sha, "Jonathan-Harris1975/RAMS", "main", [run(53124678343)], lambda _item: job("skipped")
+        )
+        self.assertEqual(boundary_only["boundary"], "pass")
+        self.assertEqual(boundary_only["isolated_full_scan"], "unknown")
+        self.assertEqual(boundary_only["evidence_run_id"], None)
+
     def test_unknowns_are_not_green_and_no_secret_values_are_emitted(self):
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "evidence.json"

@@ -17,6 +17,8 @@
     "trivy_status",
     "codecov_status",
     "dast_status",
+    "security_coverage_status",
+    "private_api_security",
     "kilo_triggered",
     "kilo_trigger_reason",
     "repair_provider",
@@ -100,6 +102,37 @@
     },
     "dast_status": {
       "$ref": "#/$defs/status"
+    },
+    "security_coverage_status": {
+      "$ref": "#/$defs/status"
+    },
+    "private_api_security": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "boundary",
+        "isolated_full_scan",
+        "evidence_run_id",
+        "scope"
+      ],
+      "properties": {
+        "boundary": {
+          "$ref": "#/$defs/status"
+        },
+        "isolated_full_scan": {
+          "$ref": "#/$defs/status"
+        },
+        "evidence_run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
     },
     "kilo_triggered": {
       "type": [
@@ -245,6 +278,10 @@
           "minLength": 1
         },
         "dast_status": {
+          "type": "string",
+          "minLength": 1
+        },
+        "security_coverage_status": {
           "type": "string",
           "minLength": 1
         },
