@@ -370,6 +370,33 @@
           "type": "string"
         }
       }
+    },
+    "private_api_security": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "boundary",
+        "isolatedFullScan",
+        "evidenceRunId",
+        "scope"
+      ],
+      "properties": {
+        "boundary": {
+          "$ref": "#/$defs/status"
+        },
+        "isolatedFullScan": {
+          "$ref": "#/$defs/status"
+        },
+        "evidenceRunId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "const": "isolated fixture; not live ingress evidence"
+        }
+      }
     }
   },
   "$defs": {
