@@ -431,17 +431,33 @@ class Settings(BaseSettings):
         }
         if self.rams_git_egress_mode == "sage":
             required["RAMS_GIT_READ_CALLER_TOKEN"] = self.rams_git_read_caller_token
-            if self.rams_git_creation_enabled:
+            if self.rams_git_creation_enabled or self.rms_push_enabled:
                 required["RAMS_GIT_WRITE_CALLER_TOKEN"] = self.rams_git_write_caller_token
+                self.rams_git_creation_enabled = True
+            if self.rms_push_enabled and (
+                self.rams_github_egress_mode != "sage" or self.rams_r2_egress_mode != "sage"
+            ):
+                raise ConfigurationError(
+                    "git/github/r2 egress must all be SAGE when push is enabled"
+                )
         if self.rams_github_egress_mode == "sage":
             required["RAMS_GITHUB_EGRESS_CALLER_TOKEN"] = self.rams_github_egress_caller_token
         if self.rams_model_egress_mode == "sage":
-            required.pop("OPENROUTER_API_KEY")
+            if _configured_value(self.openrouter_api_key):
+                raise ConfigurationError("OPENROUTER_API_KEY must not be set when model egress is SAGE")
+            required.pop("OPENROUTER_API_KEY", None)
             required["RAMS_MODEL_EGRESS_CALLER_TOKEN"] = self.rams_model_egress_caller_token
         if self.rams_r2_egress_mode == "sage":
             for name in ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
                 required.pop(name)
             required["RAMS_R2_EGRESS_CALLER_TOKEN"] = self.rams_r2_egress_caller_token
+        if self.rams_website_egress_mode == "sage":
+            required["RAMS_WEBSITE_EGRESS_CALLER_TOKEN"] = self.rams_website_egress_caller_token
+        if self.ops_alert_sage_enabled:
+            required["OPS_ALERT_SAGE_TOKEN"] = self.ops_alert_sage_token
+        if self.rams_git_egress_mode == "sage" and self.rams_github_egress_mode == "sage":
+            if _configured_value(self.github_token_value) or _configured_value(self.rms_github_token):
+                raise ConfigurationError("GitHub token must not be set when git/github egress is SAGE")
         if self.rms_repo_bootstrap_enabled:
             required.update(
                 {
