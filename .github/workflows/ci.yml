@@ -59,6 +59,9 @@ jobs:
           python -m pip install --disable-pip-version-check --no-index --no-deps --no-build-isolation -e .
           python -m pip check
 
+      - name: Test lifecycle evidence emission coverage
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_emit_lifecycle_evidence.py'
+
       - name: Run tests
         env:
           R2_ENDPOINT: "https://test.r2.cloudflarestorage.com"
