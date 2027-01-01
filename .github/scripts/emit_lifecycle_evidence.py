@@ -151,8 +151,14 @@ def lifecycle_complete(record):
     return all(record.get(field) == "pass" for field in STATUS_FIELDS)
 
 
-def lifecycle_final_state(record, security_status="unknown"):
-    """Keep lifecycle GREEN fail-closed across public or private security coverage."""
+def lifecycle_final_state(record, fields=None, security_status="unknown"):
+    """Keep lifecycle GREEN fail-closed across public or private security coverage.
+
+    ``fields`` is accepted for callers of the previous signature. The canonical
+    ``STATUS_FIELDS`` tuple is authoritative for every transition so
+    ``lifecycle_complete`` and the persisted ``final_state`` cannot drift;
+    ``dast_status`` is folded into ``security_coverage_status``.
+    """
     coverage = record.get("security_coverage_status", "unknown")
     failed = [field for field in STATUS_FIELDS if record.get(field) == "fail"]
     if security_status == "fail":

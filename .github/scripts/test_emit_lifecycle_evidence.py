@@ -44,15 +44,20 @@ class EvidenceTests(unittest.TestCase):
         base = {field: "pass" for field in helpers["STATUS_FIELDS"]}
         base.update({"dast_status": "not_applicable", "final_state": "UNKNOWN"})
         cases = [
-            base,
-            {**base, "socket_status": "fail"},
-            {**base, "security_coverage_status": "unknown"},
-            {**base, "security_coverage_status": "running"},
-            {**base, "dast_status": "fail", "security_coverage_status": "fail"},
-            {**base, "codecov_status": "running"},
+            (base, "unknown"),
+            ({**base, "dast_status": "pass"}, "unknown"),
+            ({**base, "socket_status": "fail"}, "unknown"),
+            ({**base, "deployment_status": "fail"}, "unknown"),
+            ({**base, "deployment_status": "running"}, "unknown"),
+            ({**base, "codecov_status": "unknown"}, "unknown"),
+            ({**base, "security_coverage_status": "unknown"}, "unknown"),
+            ({**base, "security_coverage_status": "running"}, "unknown"),
+            ({**base, "dast_status": "fail", "security_coverage_status": "fail"}, "unknown"),
+            ({**base, "codecov_status": "running"}, "unknown"),
+            ({**base, "trivy_status": "unknown", "gitleaks_status": "unknown"}, "fail"),
         ]
-        for record in cases:
-            helpers["lifecycle_final_state"](record)
+        for record, security_status in cases:
+            helpers["lifecycle_final_state"](record, security_status=security_status)
             self.assertEqual(
                 helpers["lifecycle_complete"](record),
                 record["final_state"] == "GREEN",
