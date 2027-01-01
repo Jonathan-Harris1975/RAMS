@@ -75,10 +75,14 @@ def private_api_security_status(boundary, full_scan, evidence_run_id=None):
 def security_coverage_status(repository, dast_enabled, dast_status, private_evidence):
     """Require both private checks for RAMS when public DAST is disabled."""
     if repository == "RAMS" and not dast_enabled:
-        return combine_statuses([
-            private_evidence.get("boundary", "unknown"),
-            private_evidence.get("isolated_full_scan", "unknown"),
-        ])
+        boundary = private_evidence.get("boundary", "unknown")
+        full_scan = private_evidence.get("isolated_full_scan", "unknown")
+        run_id = private_evidence.get("evidence_run_id")
+        if boundary == "pass" and full_scan == "pass" and not (
+            isinstance(run_id, str) and re.fullmatch(r"[0-9]+", run_id)
+        ):
+            return "unknown"
+        return combine_statuses([boundary, full_scan])
     return dast_status if dast_status in STATUSES else "unknown"
 
 
