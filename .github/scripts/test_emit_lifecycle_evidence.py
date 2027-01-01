@@ -109,7 +109,7 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(
                 helpers["security_coverage_status"](
                     "not_applicable",
-                    {"boundary": "pass", "isolatedFullScan": "pass"},
+                    {"boundary": "pass", "isolatedFullScan": "pass", "evidenceRunId": "53125020189"},
                 ),
                 "pass",
             )
