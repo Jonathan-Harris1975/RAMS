@@ -9,7 +9,10 @@ from repo_mgmt.sage_model_egress import sage_model_configured
 
 def settings(**extra):
     return Settings(**{"rams_model_egress_mode": "sage", "rams_model_egress_caller_token": "a"*43,
-                       "openrouter_api_key": "", "rams_r2_egress_mode": "sage", "rams_r2_egress_caller_token": "b"*43, "rms_leanctx_base_url": "https://external.invalid",
+                       "openrouter_api_key": "", "openrouter_primary_model": "openai/gpt-5.6-luna",
+                       "openrouter_secondary_model": "openai/gpt-6.1-terra",
+                       "openrouter_triage_model": "openai/gpt-5.6-luna",
+                       "rams_r2_egress_mode": "sage", "rams_r2_egress_caller_token": "b"*43, "rms_leanctx_base_url": "https://external.invalid",
                        "rms_context_gateway_base_url": "https://other.invalid",
                        "rms_openrouter_scheduled_flex_enabled": False, **extra})
 

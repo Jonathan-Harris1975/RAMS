@@ -27,6 +27,11 @@ def strict(monkeypatch, **extra):
         "rms_aims_repo_url": "https://github.com/Jonathan-Harris1975/AIMS",
         "r2_access_key_id": "", "r2_secret_access_key": "", "openrouter_api_key": "",
         "rms_github_token": None, "github_token": None,
+        # CI intentionally exports inexpensive legacy model aliases. Strict
+        # fixtures must explicitly select the two approved SAGE models.
+        "openrouter_primary_model": "openai/gpt-5.6-luna",
+        "openrouter_secondary_model": "openai/gpt-6.1-terra",
+        "openrouter_triage_model": "openai/gpt-5.6-luna",
     }
     params.update(extra)
     return Settings(**params)
@@ -51,6 +56,7 @@ def test_strict_guard_exact_config_no_push_preserved(monkeypatch):
     ({"rams_git_creation_enabled": True, "rams_git_write_caller_token": "g"*43}, "UNNEEDED_GIT_WRITE_IDENTITY"),
     ({"rms_website_repo_url": "https://github.com/other/website"}, "REPOSITORY_OR_STORAGE_SCOPE_DENIED"),
     ({"rms_primary_max_tokens": 8192}, "MODEL_OR_PRIVACY_SCOPE_DENIED"),
+    ({"openrouter_primary_model": "qwen/qwen3.7-plus"}, "MODEL_OR_PRIVACY_SCOPE_DENIED"),
     ({"rms_headroom_kompress_model": "downloadable"}, "MODEL_OR_PRIVACY_SCOPE_DENIED"),
     ({"rms_aims_validation_commands": "curl https://external.invalid"}, "VALIDATION_OR_EXECUTION_SCOPE_DENIED"),
 ])
