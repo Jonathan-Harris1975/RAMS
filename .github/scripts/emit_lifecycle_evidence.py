@@ -206,6 +206,9 @@ def collect_current_evidence(record):
                 if item.get("name") == "Boot API and verify isolated private security boundary"), None))
             scan = result_status(next((item for item in steps
                 if item.get("name") == "Run isolated ZAP full scan"), None))
+            if result_status(job) != "pass":
+                boundary = "unknown"
+                scan = "unknown"
             observation = {
                 "boundary": boundary,
                 "isolatedFullScan": scan,
