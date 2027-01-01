@@ -132,7 +132,34 @@
           "type": "string",
           "minLength": 1
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "boundary",
+              "isolated_full_scan"
+            ],
+            "properties": {
+              "boundary": {
+                "const": "pass"
+              },
+              "isolated_full_scan": {
+                "const": "pass"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence_run_id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[0-9]+$"
+              }
+            }
+          }
+        }
+      ]
     },
     "kilo_triggered": {
       "type": [
