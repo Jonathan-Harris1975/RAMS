@@ -9,17 +9,73 @@ from scripts import verify_private_api_security as private_security
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_public_dast_schedule_retained_until_ordinary_acceptance():
+def test_public_dast_schedule_retired_with_private_ci_replacement():
     workflows = ROOT / ".github/workflows"
-    launcher = yaml.safe_load((workflows / "weekend-phase-launcher.yml").read_text())
+    launcher_path = workflows / "weekend-phase-launcher.yml"
+    launcher = yaml.safe_load(launcher_path.read_text())
     triggers = launcher.get("on", launcher.get(True))
-    assert {item["cron"] for item in triggers["schedule"]} == {"0 14 * * 6", "0 15 * * 6", "0 18 1 * *", "0 17 1 * *"}
-    assert "dast" in triggers["workflow_dispatch"]["inputs"]["phase"]["options"]
-    assert 'workflow="ci.yml"' in (workflows / "weekend-phase-launcher.yml").read_text()
+    assert {item["cron"] for item in triggers["schedule"]} == {"0 14 * * 6", "0 15 * * 6"}
+    assert triggers["workflow_dispatch"]["inputs"]["phase"]["options"] == ["ci", "council"]
+    assert 'workflow="ci.yml"' in launcher_path.read_text()
+    assert "dast.yml" not in launcher_path.read_text()
+    assert "-f private_security_scan=true" in launcher_path.read_text()
     for name in ("pr-issue-repair.yml", "trusted-automation.yml"):
         config = yaml.safe_load((workflows / name).read_text())
         assert config.get("on", config.get(True))["schedule"]
+    # The historical manually dispatched workflow remains explicit fail-closed.
     assert "DAST_ENABLED_SETTING" in (workflows / "dast.yml").read_text()
+
+
+@pytest.mark.parametrize(("event", "manual", "cron", "offset", "expected"), (
+    ("schedule", "", "0 15 * * 6", "+0000", "ci"),
+    ("schedule", "", "0 14 * * 6", "+0100", "ci"),
+    ("schedule", "", "0 15 * * 6", "+0100", "none"),
+    ("schedule", "", "0 14 * * 6", "+0000", "none"),
+    ("schedule", "", "0 18 1 * *", "+0000", "none"),
+    ("schedule", "", "0 17 1 * *", "+0100", "none"),
+    ("workflow_dispatch", "ci", "", "+0000", "ci"),
+    ("workflow_dispatch", "council", "", "+0000", "council"),
+    ("workflow_dispatch", "dast", "", "+0000", "error"),
+))
+def test_launcher_real_shell_dispatches_only_private_ci_or_council(tmp_path, event, manual, cron, offset, expected):
+    import os
+    import subprocess
+
+    launcher = yaml.safe_load((ROOT / ".github/workflows/weekend-phase-launcher.yml").read_text())
+    steps = launcher["jobs"]["dispatch"]["steps"]
+    resolve = next(step["run"] for step in steps if step.get("id") == "slot")
+    dispatch = next(step["run"] for step in steps if step["name"] == "Dispatch phase workflow")
+    date = tmp_path / "date"
+    date.write_text(f"#!/bin/sh\nprintf '%s\\n' '{offset}'\n")
+    date.chmod(0o700)
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$COMMAND_LOG\"\n")
+    gh.chmod(0o700)
+    output = tmp_path / "output"
+    log = tmp_path / "commands"
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "EVENT_NAME": event,
+           "MANUAL_PHASE": manual, "SCHEDULE_EXPR": cron, "GITHUB_OUTPUT": str(output),
+           "GITHUB_REPOSITORY": "owner/fixture", "DEFAULT_BRANCH": "main", "COMMAND_LOG": str(log)}
+    result = subprocess.run(["bash", "-c", resolve], env=env, capture_output=True, text=True)
+    if expected == "error":
+        assert result.returncode != 0
+        assert not log.exists()
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    if expected == "none":
+        assert outputs == {"run": "false"}
+        assert not log.exists()
+        return
+    assert outputs == {"run": "true", "phase": expected, "workflow": f"{expected}.yml"}
+    env.update(PHASE=outputs["phase"], WORKFLOW=outputs["workflow"])
+    result = subprocess.run(["bash", "-c", dispatch], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    commands = log.read_text().splitlines()
+    base_args = "--repo owner/fixture --ref main"
+    assert commands == ([f"workflow run ci.yml {base_args} -f private_security_scan=true",
+                         f"workflow run codeql.yml {base_args}", f"workflow run security.yml {base_args}"]
+                        if expected == "ci" else [f"workflow run council.yml {base_args}"])
 
 
 def test_private_security_never_targets_live_origin():
