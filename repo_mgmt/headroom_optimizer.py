@@ -57,6 +57,10 @@ class HeadroomOptimizer:
     ) -> HeadroomOutcome:
         """Return optimised messages, or originals when compression is unsuitable."""
         original = [dict(message) for message in messages]
+        if getattr(self._cfg, "rams_sage_only_required", False):
+            # No optional third-party tokenizer/cache/telemetry network path
+            # until the pinned library is independently proven offline.
+            return HeadroomOutcome(messages=original, skipped_reason="sage_only_unverified_dependency")
         if not self._cfg.rms_headroom_enabled:
             return HeadroomOutcome(messages=original, skipped_reason="disabled")
         if exact_context:

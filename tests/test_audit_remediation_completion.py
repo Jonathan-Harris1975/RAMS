@@ -65,7 +65,7 @@ class Github:
 def setup():
     cfg = SimpleNamespace(rms_report_prefix='qa-suite/reports', r2_bucket_audits='audits',
         rms_report_max_bytes=4194304, repo_url_for=lambda _: 'https://github.com/Jonathan-Harris1975/AIMS',
-        repo_branch_for=lambda _: 'main')
+        repo_branch_for=lambda _: 'main', rams_website_egress_mode='legacy')
     storage, github = Storage(), Github()
     return AuditRemediation(cfg, storage, github, lambda _repo, _pipeline, sha, _paths: sha if github.production else None), storage, github
 
@@ -729,3 +729,30 @@ def test_register_keeps_canonical_header_source_and_normal_page_content_eligible
     assert not result["manualReview"]
     assert len(result["batches"][0]["tasks"]) == 2
     assert len(github.events) == 1
+
+
+def test_dispatch_uncertain_persisted_before_external_post_and_not_replayed():
+    service, storage, github = setup()
+    service.cfg.rams_github_egress_mode = "sage"
+    original = service.github
+    observed = []
+
+    def github_call(method, path, body=None):
+        if method == "POST":
+            observed.append(body)
+            state = service.read("qa-suite/reports/remediation/content/run-uncertain/state.json")
+            assert state["batches"][0]["sageDispatchOutcome"] == "uncertain"
+            raise TimeoutError("synthetic response lost")
+        return original(method, path, body)
+
+    service.github = github_call
+    import pytest
+    with pytest.raises(TimeoutError):
+        service.register("content", "run-uncertain", audit(), [task()])
+    key = "qa-suite/reports/remediation/content/run-uncertain/state.json"
+    state = service.read(key)
+    assert state["batches"][0]["sageDispatchOutcome"] == "uncertain"
+    state["batches"][0]["dispatchRequestedAt"] = 0
+    service.write(key, state)
+    service.reconcile("content", "run-uncertain")
+    assert len(observed) == 1

@@ -15,7 +15,8 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # http-cache-semantics 4.3.0 addresses CVE-2026-93750. The npm runtime step
 # overlays every copy (hoisted or nested) and asserts the version
 # make-fetch-happen resolves, not just the root. Tar 8 has a different
-# stream API; migrate the pinned
+# stream API; the pinned 8.2.3 release includes the fixes for
+# CVE-2026-162048 (8.1.5) and CVE-2026-162092 (8.1.4). Migrate the pinned
 # npm call sites explicitly. All replacement tarballs are fetched before the
 # tar overlay because npm pack still uses the old tar API until the migration
 # patch runs. The verify_npm_archive_runtime.sh smoke test
@@ -26,7 +27,7 @@ RUN set -eux; \
     npm install --global --no-audit --no-fund npm@11.19.1; \
     test "$(npm --version)" = '11.19.1'; \
     work="$(mktemp -d)"; \
-    for spec in 'brace-expansion@5.0.12' 'undici@6.29.1' 'tar@8.1.0' 'http-cache-semantics@4.3.0'; do \
+    for spec in 'brace-expansion@5.0.12' 'undici@6.29.1' 'tar@8.2.3' 'http-cache-semantics@4.3.0'; do \
         pkg="${spec%@*}"; \
         version="${spec##*@}"; \
         mkdir -p "$work/$pkg"; \
@@ -57,7 +58,10 @@ RUN set -eux; \
     test "$(node -p "require('$consumer_dir/package.json').version")" = '4.3.0'; \
     test "$(node -p "require('$npm_root/brace-expansion/package.json').version")" = '5.0.12'; \
     test "$(node -p "require('$npm_root/undici/package.json').version")" = '6.29.1'; \
-    test "$(node -p "require('$npm_root/tar/package.json').version")" = '8.1.0'; \
+    test "$(node -p "require('$npm_root/tar/package.json').version")" = '8.2.3'; \
+    while IFS= read -r copy; do \
+        test "$(node -p "require('$copy/package.json').version")" = '8.2.3'; \
+    done < <(find "$npm_root" \( -type d -o -type l \) -name 'tar' -print); \
     node -e "require('$npm_root/brace-expansion'); require('$npm_root/undici'); require('$consumer_dir')"; \
     node /tmp/npm-runtime/migrate_npm_tar8.mjs "${npm_root%/node_modules}"; \
     npm --version | grep -Fx '11.19.1'; \

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from repo_mgmt.sage_git_transport import sage_git_profile
+
 import asyncio
 import hashlib
 import json
@@ -331,7 +333,7 @@ def _publish_report(report: RunReport, cfg: Settings, r2: Any) -> None:
             )
 
 
-def _preflight_live_repo(target_repo: Path, cfg: Settings) -> None:
+def _preflight_live_repo(target_repo: Path, cfg: Settings, pipeline_id: PipelineId = "website") -> None:
     """Fail closed if deployment or repo state is unsafe for live mutation."""
     if not process_local_idempotency_safe(cfg):
         raise RuntimeError(
@@ -352,6 +354,7 @@ def _preflight_live_repo(target_repo: Path, cfg: Settings) -> None:
         cfg.github_token_value,
         cfg.rms_git_timeout_seconds,
         cfg.rms_git_output_max_bytes,
+        **({"sage_profile": sage_git_profile(cfg, pipeline_id)} if getattr(cfg, "rams_git_egress_mode", "legacy") == "sage" else {}),
     )
     if not git_mgr.is_git_repo():
         raise RuntimeError(f"target repo is not a Git worktree: {target_repo}")
@@ -601,6 +604,12 @@ def _create_automatic_pr(
     pushed_commits = [task for task in tasks if task.get("commit_sha") and task.get("pushed")]
     if not pushed_commits:
         return None
+    sage_options: dict[str, Any] = {}
+    if getattr(cfg, "rams_github_egress_mode", "legacy") == "sage":
+        from repo_mgmt.sage_github_egress import sage_github_configured
+        if not sage_github_configured(cfg):
+            raise RuntimeError("SAGE GitHub identity denied")
+        sage_options = {"sage_token": cfg.rams_github_egress_caller_token}
     result = github_pr.create_or_get_pull_request(
         token=cfg.github_token_value,
         repo_url=cfg.repo_url_for(pipeline_id),
@@ -616,6 +625,7 @@ def _create_automatic_pr(
         api_base=cfg.rms_github_api_base,
         timeout_seconds=cfg.rms_github_api_timeout_seconds,
         max_retries=cfg.rms_github_api_max_retries,
+        **sage_options,
     )
     for task in pushed_commits:
         task["pullRequestNumber"] = result.number
@@ -738,9 +748,14 @@ async def _run_async(
             return report
 
         git_mgr = None
+        sage_base_sha: str | None = None
+        selected_sage_git = getattr(cfg, "rams_git_egress_mode", "legacy") == "sage"
         if not dry_run and queues.code_fix:
             try:
-                await asyncio.to_thread(_preflight_live_repo, target_repo, cfg)
+                if selected_sage_git:
+                    await asyncio.to_thread(_preflight_live_repo, target_repo, cfg, pipeline_id)
+                else:
+                    await asyncio.to_thread(_preflight_live_repo, target_repo, cfg)
                 baseline_validation = await asyncio.to_thread(
                     _run_baseline_validation, pipeline_id, target_repo, cfg
                 )
@@ -760,7 +775,10 @@ async def _run_async(
                     cfg.github_token_value,
                     cfg.rms_git_timeout_seconds,
                     cfg.rms_git_output_max_bytes,
+                    **({"sage_profile": sage_git_profile(cfg, pipeline_id)} if getattr(cfg, "rams_git_egress_mode", "legacy") == "sage" else {}),
                 )
+                if selected_sage_git:
+                    sage_base_sha = await asyncio.to_thread(git_mgr.current_head)
                 await asyncio.to_thread(git_mgr.create_branch, branch)
             except Exception as exc:
                 error = (
@@ -784,6 +802,15 @@ async def _run_async(
                 )
             else:
                 tasks.append(dict(issue))
+
+        if not dry_run and selected_sage_git and git_mgr is not None and sage_base_sha is not None:
+            from repo_mgmt.sage_git_publication import publish_validated_branch
+            publication_error = await asyncio.to_thread(
+                publish_validated_branch, cfg=cfg, r2=r2, git=git_mgr, pipeline=pipeline_id,
+                run_id=actual_run_id, branch=branch, base_sha=sage_base_sha, tasks=tasks,
+            )
+            if publication_error:
+                error = _append_error(error, publication_error)
 
         if not dry_run and cfg.rms_create_pr:
             try:

@@ -8,6 +8,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from repo_mgmt.sage_github_egress import request as sage_request
+
 
 class GitHubPullRequestError(RuntimeError):
     """Raised when RAMS cannot resolve or create the required pull request."""
@@ -70,8 +72,18 @@ def _request_with_retry(
     headers: dict[str, str] | None = None,
     params: dict[str, str | int] | None = None,
     json: dict[str, object] | None = None,
+    sage_token: str | None = None,
 ) -> httpx.Response:
     """Issue a GitHub request with bounded retry for transient failures only."""
+    if sage_token is not None:
+        try:
+            u = urlparse(url)
+            if u.scheme != "https" or u.netloc != "api.github.com" or u.fragment:
+                raise ValueError("SAGE GitHub target denied")
+            return sage_request(sage_token, method, u.path + ("?" + u.query if u.query else ""),
+                                timeout=20, params=params, body=json, client=client)
+        except (httpx.HTTPError, ValueError) as exc:
+            raise GitHubPullRequestError("SAGE GitHub outcome uncertain or denied; do not retry") from exc
     attempts = max_retries + 1
     last_error: Exception | None = None
     for attempt in range(attempts):
@@ -107,6 +119,7 @@ def _find_open_pr(
     head: str,
     max_retries: int,
     headers: dict[str, str],
+    sage_token: str | None = None,
 ) -> dict[str, object] | None:
     """Return an existing open PR for this exact head/base pair when present."""
     url = f"{api_base.rstrip('/')}/repos/{owner}/{repo}/pulls"
@@ -117,12 +130,15 @@ def _find_open_pr(
         max_retries=max_retries,
         params={"state": "open", "head": f"{owner}:{head}", "base": base, "per_page": 10},
         headers=headers,
+        sage_token=sage_token,
     )
     if response.status_code != 200:
         raise GitHubPullRequestError(_response_error(response))
     payload = response.json()
     if not isinstance(payload, list):
         raise GitHubPullRequestError("GitHub API returned an invalid pull-request list")
+    if sage_token is not None and (len(payload) > 1 or any(not isinstance(item, dict) for item in payload)):
+        raise GitHubPullRequestError("SAGE GitHub returned ambiguous or invalid pull-request identity")
     for item in payload:
         if isinstance(item, dict):
             return item
@@ -164,10 +180,13 @@ def create_or_get_pull_request(
     timeout_seconds: float = 20.0,
     max_retries: int = 2,
     client: httpx.Client | None = None,
+    sage_token: str | None = None,
 ) -> PullRequestResult:
     """Create one non-draft PR for a pushed RAMS QA branch, idempotently."""
     token_value = str(token or "").strip()
-    if not token_value:
+    if sage_token is not None and (not sage_token or sage_token == token_value):
+        raise GitHubPullRequestError("SAGE GitHub identity denied")
+    if not token_value and sage_token is None:
         raise GitHubPullRequestError("automatic PR creation requires RMS_GITHUB_TOKEN/GITHUB_TOKEN")
     if not base_branch.strip() or not head_branch.strip():
         raise GitHubPullRequestError("automatic PR creation requires non-empty base/head branches")
@@ -177,12 +196,20 @@ def create_or_get_pull_request(
     owner, repo = parse_github_repo(repo_url)
     headers = {
         "Accept": "application/vnd.github+json",
-        "Authorization": f"Bearer {token_value}",
+        **({"Authorization": f"Bearer {token_value}"} if sage_token is None else {}),
         "X-GitHub-Api-Version": "2026-03-10",
         "User-Agent": "RAMS/1.1",
     }
     owns_client = client is None
-    http = client or httpx.Client(timeout=timeout_seconds, headers=headers, follow_redirects=False)
+    http = client or (httpx.Client(timeout=timeout_seconds, follow_redirects=False, trust_env=False) if sage_token is not None
+                      else httpx.Client(timeout=timeout_seconds, headers=headers, follow_redirects=False))
+    def resolved(payload: dict[str, object], *, created: bool) -> PullRequestResult:
+        result = _to_result(payload, created=created)
+        if sage_token is not None and (result.base != base_branch or result.head != head_branch
+                                       or result.url != f"https://github.com/{owner}/{repo}/pull/{result.number}"):
+            raise GitHubPullRequestError("SAGE GitHub mismatched pull-request receipt")
+        return result
+
     try:
         existing = _find_open_pr(
             http,
@@ -193,9 +220,10 @@ def create_or_get_pull_request(
             head=head_branch,
             max_retries=max_retries,
             headers=headers,
+            sage_token=sage_token,
         )
         if existing is not None:
-            return _to_result(existing, created=False)
+            return resolved(existing, created=False)
 
         endpoint = f"{api_base.rstrip('/')}/repos/{owner}/{repo}/pulls"
         response = _request_with_retry(
@@ -204,6 +232,7 @@ def create_or_get_pull_request(
             endpoint,
             max_retries=max_retries,
             headers=headers,
+            sage_token=sage_token,
             json={
                 "title": title,
                 "head": head_branch,
@@ -217,7 +246,7 @@ def create_or_get_pull_request(
             payload = response.json()
             if not isinstance(payload, dict):
                 raise GitHubPullRequestError("GitHub API returned an invalid create-PR response")
-            return _to_result(payload, created=True)
+            return resolved(payload, created=True)
 
         # A retried request can race with successful PR creation. Resolve the
         # canonical open PR before treating GitHub's 422 as a hard failure.
@@ -231,9 +260,10 @@ def create_or_get_pull_request(
                 head=head_branch,
                 max_retries=max_retries,
                 headers=headers,
+                sage_token=sage_token,
             )
             if existing is not None:
-                return _to_result(existing, created=False)
+                return resolved(existing, created=False)
         raise GitHubPullRequestError(_response_error(response))
     finally:
         if owns_client:

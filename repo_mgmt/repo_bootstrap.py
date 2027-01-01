@@ -9,6 +9,8 @@ errors when GitHub authentication is missing or rejected.
 
 from __future__ import annotations
 
+from repo_mgmt.sage_git_transport import SageGitProfile, sage_git_profile
+
 import base64
 import logging
 import os
@@ -146,12 +148,15 @@ def _run(
     url: str,
     timeout_seconds: int,
     max_output_bytes: int,
+    sage_profile: SageGitProfile | None = None,
 ) -> None:
     """Run a Git command and raise a scrubbed RuntimeError on failure."""
     logger.debug("repo_bootstrap: running %s", _safe_command_for_log(command, token))
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     env.setdefault("GIT_ASKPASS", "true")
+    if sage_profile is not None:
+        env = sage_profile.env(sage_profile.read_token if "clone" in command or "fetch" in command else None)
     result = run_bounded(
         command,
         cwd=cwd,
@@ -163,9 +168,14 @@ def _run(
     )
     if result.return_code != 0:
         output = _scrub_output(result.output.strip(), token)
-        output = _operator_hint(
-            output or f"git exited with {result.return_code}", url=url, token=token
-        )
+        if sage_profile is not None:
+            for secret in (sage_profile.read_token, sage_profile.write_token):
+                if secret:
+                    output = _scrub_output(output, secret)
+        else:
+            output = _operator_hint(
+                output or f"git exited with {result.return_code}", url=url, token=token
+            )
         raise RuntimeError(output)
 
 
@@ -181,6 +191,7 @@ def _clone_or_refresh(
     timeout_seconds: int,
     clone_depth: int,
     max_output_bytes: int,
+    sage_profile: SageGitProfile | None = None,
 ) -> BootstrapResult:
     """Clone a missing repo or refresh an existing worktree to the configured branch."""
     url = target.url.strip()
@@ -222,8 +233,10 @@ def _clone_or_refresh(
 
     try:
         target.path.parent.mkdir(parents=True, exist_ok=True)
-        git = _git_base_command(token, url)
+        git = ["git"] if sage_profile is not None else _git_base_command(token, url)
         if _is_git_worktree(target.path):
+            if sage_profile is not None:
+                sage_profile.validate_worktree(target.path)
             _run(
                 [
                     *git,
@@ -231,7 +244,7 @@ def _clone_or_refresh(
                     "--no-tags",
                     "--depth",
                     str(clone_depth),
-                    "origin",
+                    sage_profile.url if sage_profile is not None else "origin",
                     target.branch,
                 ],
                 cwd=target.path,
@@ -239,6 +252,7 @@ def _clone_or_refresh(
                 url=url,
                 timeout_seconds=timeout_seconds,
                 max_output_bytes=max_output_bytes,
+                **({"sage_profile": sage_profile} if sage_profile is not None else {}),
             )
             _run(
                 [*git, "checkout", "-B", target.branch, "FETCH_HEAD"],
@@ -247,6 +261,7 @@ def _clone_or_refresh(
                 url=url,
                 timeout_seconds=timeout_seconds,
                 max_output_bytes=max_output_bytes,
+                **({"sage_profile": sage_profile} if sage_profile is not None else {}),
             )
             return BootstrapResult(
                 label=target.label,
@@ -257,6 +272,8 @@ def _clone_or_refresh(
             )
 
         if target.path.exists() and any(target.path.iterdir()):
+            if sage_profile is not None:
+                raise ValueError("SAGE Git refuses to replace an existing non-Git worktree")
             shutil.rmtree(target.path)
 
         _run(
@@ -267,16 +284,18 @@ def _clone_or_refresh(
                 str(clone_depth),
                 "--no-tags",
                 "--single-branch",
+                *(["--no-recurse-submodules", "--template="] if sage_profile is not None else []),
                 "--branch",
                 target.branch,
-                url,
+                sage_profile.url if sage_profile is not None else url,
                 str(target.path),
             ],
-            cwd=None,
+            cwd=Path("/") if sage_profile is not None else None,
             token=token,
             url=url,
             timeout_seconds=timeout_seconds,
             max_output_bytes=max_output_bytes,
+            **({"sage_profile": sage_profile} if sage_profile is not None else {}),
         )
         return BootstrapResult(
             label=target.label,
@@ -376,6 +395,8 @@ def bootstrap_repositories(
             timeout_seconds=cfg.rms_git_timeout_seconds,
             clone_depth=cfg.rms_git_clone_depth,
             max_output_bytes=cfg.rms_git_output_max_bytes,
+            **({"sage_profile": sage_git_profile(cfg, pipeline_id or ("website" if target.label == "website" else "content"))}
+               if getattr(cfg, "rams_git_egress_mode", "legacy") == "sage" else {}),
         )
         for target in targets
     ]

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from .process_runner import run_bounded
+from .sage_git_transport import SageGitProfile
 
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
 _DEFAULT_GIT_TIMEOUT_SECONDS = 30
@@ -51,6 +53,7 @@ class GitManager:
         github_token: str | None = None,
         timeout_seconds: int = _DEFAULT_GIT_TIMEOUT_SECONDS,
         max_output_bytes: int = _DEFAULT_GIT_OUTPUT_MAX_BYTES,
+        sage_profile: SageGitProfile | None = None,
     ) -> None:
         """Initialise a branch-safe Git wrapper for one target repository."""
         self.target_repo = Path(target_repo)
@@ -59,11 +62,21 @@ class GitManager:
         self.github_token = str(github_token or "").strip() or None
         self.timeout_seconds = timeout_seconds
         self.max_output_bytes = max_output_bytes
+        self.sage_profile = sage_profile
+        self._sage_push_attempted = False
 
     def _git(self, *args: str) -> str:
         """Run Git with a bounded output tail and prompts disabled."""
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-        if self.github_token:
+        if self.sage_profile is not None:
+            if not args or args[0] not in {"rev-parse", "status", "branch", "checkout", "add", "commit", "push", "reset", "restore", "rev-list"}:
+                raise BranchSafetyError("SAGE Git command outside governed local/creation scope")
+            if args[0] == "push" and (len(args) != 4 or args[1] != "--no-follow-tags"
+                                      or args[2] != self.sage_profile.url):
+                raise BranchSafetyError("SAGE Git remote or command scope denied")
+            self.sage_profile.validate_worktree(self.target_repo)
+            env = self.sage_profile.env(self.sage_profile.write_token if args[0] == "push" else None)
+        elif self.github_token:
             encoded = base64.b64encode(
                 f"x-access-token:{self.github_token}".encode("utf-8")
             ).decode("ascii")
@@ -83,11 +96,14 @@ class GitManager:
             raise GitManagerError(
                 f"git {' '.join(args)} timed out after {self.timeout_seconds}s"
             )
+        output = result.output.strip()
+        if self.sage_profile is not None:
+            for secret in (self.sage_profile.read_token, self.sage_profile.write_token):
+                if secret:
+                    output = output.replace(secret, "<redacted>")
         if result.return_code != 0:
-            raise GitManagerError(
-                result.output.strip() or f"git {' '.join(args)} failed"
-            )
-        return result.output.strip()
+            raise GitManagerError(output or f"git {' '.join(args)} failed")
+        return output
 
     def _git_no_output(self, *args: str) -> None:
         """Run git and discard stdout."""
@@ -110,6 +126,8 @@ class GitManager:
 
     def assert_write_allowed(self) -> None:
         """Block every file mutation, stage, commit, and push on main/master."""
+        if self.sage_profile is not None and self._sage_push_attempted:
+            raise BranchSafetyError("SAGE Git creation already attempted; no further write or replay")
         branch = self.current_branch()
         if branch in _PROTECTED_BRANCHES:
             raise BranchSafetyError(
@@ -146,6 +164,8 @@ class GitManager:
         Creating an rms-qa/* branch from main/master is intentionally permitted;
         all actual writes still call assert_write_allowed() after checkout.
         """
+        if self.sage_profile is not None and not self.sage_profile.branch_allowed(branch_name):
+            raise BranchSafetyError("SAGE Git creation scope denied")
         if branch_name in _PROTECTED_BRANCHES:
             raise BranchSafetyError(
                 f"Refusing to create/use protected branch {branch_name!r}"
@@ -157,6 +177,8 @@ class GitManager:
             )
         self.assert_clean_worktree()
         branches = set(self._git("branch", "--format=%(refname:short)").splitlines())
+        if self.sage_profile is not None and (branch_name in branches or self.current_branch() != "main"):
+            raise BranchSafetyError("SAGE Git requires a fresh QA branch from main; no reuse")
         if branch_name in branches:
             self._git_no_output("checkout", branch_name)
         else:
@@ -176,6 +198,24 @@ class GitManager:
         self._git_no_output("commit", "-m", message)
         return self._git("rev-parse", "--short", "HEAD")
 
+    def validated_commit_sequence(self, base: str) -> list[str]:
+        """Read the exact linear commit chain from a known base; no hidden merges."""
+        if not re.fullmatch(r"[a-f0-9]{40}", base):
+            raise GitManagerError("invalid SAGE publication base")
+        self.assert_clean_worktree()
+        rows = self._git("rev-list", "--reverse", "--parents", base + "..HEAD").splitlines()
+        parent = base
+        commits = []
+        for row in rows:
+            fields = row.split()
+            if len(fields) != 2 or fields[1] != parent or not re.fullmatch(r"[a-f0-9]{40}", fields[0]):
+                raise GitManagerError("SAGE publication chain is not an exact linear sequence")
+            parent = fields[0]
+            commits.append(parent)
+        if parent != self.current_head():
+            raise GitManagerError("SAGE publication head mismatch")
+        return commits
+
     def push_branch(self, branch_name: str) -> bool:
         """Push the current QA branch when enabled and report whether it was published."""
         if not self.push_enabled:
@@ -187,7 +227,16 @@ class GitManager:
             raise BranchSafetyError(
                 f"Refusing to push non-QA/protected branch {branch_name!r}"
             )
-        self._git_no_output("push", "--set-upstream", "origin", branch_name)
+        if self.sage_profile is not None:
+            if not self.sage_profile.creation_enabled or not self.sage_profile.branch_allowed(branch_name) or self.current_branch() != branch_name:
+                raise BranchSafetyError("SAGE Git creation scope denied")
+            # One attempt per admitted run. Remote also rejects every nonzero
+            # old OID, so stale/forced branch updates cannot reach GitHub.
+            self._sage_push_attempted = True
+            self._git_no_output("push", "--no-follow-tags", self.sage_profile.url,
+                                f"refs/heads/{branch_name}:refs/heads/{branch_name}")
+        else:
+            self._git_no_output("push", "--set-upstream", "origin", branch_name)
         return True
 
     def capture_task_state(self, paths: list[str]) -> TaskRepoSnapshot:
