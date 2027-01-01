@@ -417,7 +417,7 @@ def main() -> None:
                       "final_state": record["final_state"],
                       "complete": all(record[field] == "pass" for field in (
                           "ci_gate", "socket_status", "codeql_status", "gitleaks_status",
-                          "trivy_status", "codecov_status", "dast_status", "deployment_status",
+                          "trivy_status", "codecov_status", "security_coverage_status", "deployment_status",
                       ))}))
 
 
