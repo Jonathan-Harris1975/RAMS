@@ -44,6 +44,31 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(helpers["result_status"]({"status": "requested"}), "running")
             self.assertEqual(helpers["combine_statuses"](["pass", "unknown"]), "unknown")
             self.assertEqual(helpers["combine_statuses"](["pass", "fail"]), "fail")
+            self.assertEqual(
+                helpers["security_coverage_status"](
+                    "not_applicable",
+                    {"boundary": "pass", "isolatedFullScan": "pass"},
+                ),
+                "pass",
+            )
+            self.assertEqual(
+                helpers["security_coverage_status"](
+                    "not_applicable",
+                    {"boundary": "pass", "isolatedFullScan": "unknown"},
+                ),
+                "unknown",
+            )
+            self.assertEqual(
+                helpers["security_coverage_status"](
+                    "not_applicable",
+                    {"boundary": "pass", "isolatedFullScan": "fail"},
+                ),
+                "fail",
+            )
+            self.assertEqual(
+                helpers["security_coverage_status"]("pass", {"boundary": "unknown"}),
+                "pass",
+            )
             self.assertEqual(row["repair_attempts"], 0)
             self.assertNotIn("token", json.dumps(row).lower())
             schema = json.loads(

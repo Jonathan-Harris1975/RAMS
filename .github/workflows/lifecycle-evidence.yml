@@ -25,6 +25,8 @@ concurrency:
 
 jobs:
   evidence:
+    env:
+      DAST_ENABLED: ${{ vars.DAST_ENABLED || 'false' }}
     if: >-
       ${{ github.ref == 'refs/heads/main' &&
           (github.event_name == 'workflow_dispatch' ||
