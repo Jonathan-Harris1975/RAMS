@@ -36,7 +36,7 @@ def website_release_sha(cfg: Settings) -> str | None:
                 if len(response.content) > 65536:
                     return None
                 data = response.json()
-                if not isinstance(data, dict) or set(data) != {"commit_sha"}:
+                if not isinstance(data, dict) or "commit_sha" not in data:
                     return None
                 sha = data.get("commit_sha")
                 return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
