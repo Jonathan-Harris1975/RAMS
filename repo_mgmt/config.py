@@ -288,6 +288,11 @@ class Settings(BaseSettings):
     rms_release_id: str = ""
     ops_alert_webhook_url: str = ""
     ops_alert_webhook_token: str = ""
+    ops_alert_sage_enabled: bool = False
+    ops_alert_sage_token: str = Field(default="", repr=False)
+    # Selected SAGE egress never falls back to the former direct provider.
+    rams_website_egress_mode: Literal["legacy", "sage"] = "legacy"
+    rams_website_egress_caller_token: str = Field(default="", repr=False)
     ops_alert_timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
 
     rms_report_prefix: str = "qa-suite/reports"
@@ -337,6 +342,7 @@ class Settings(BaseSettings):
         "rms_engineering_council_enabled",
         "rms_engineering_council_expert_enabled",
         "rms_temp_cleanup_enabled",
+        "ops_alert_sage_enabled",
         mode="before",
     )
     @classmethod

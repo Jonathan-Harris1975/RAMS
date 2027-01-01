@@ -18,6 +18,7 @@ import httpx
 
 from repo_mgmt.github_pr import GitHubPullRequestError, parse_github_repo
 from repo_mgmt.issue_normaliser import website_rendered_header_scope
+from repo_mgmt.sage_website_egress import website_release_sha
 
 _LOCKS = {pipeline: threading.RLock() for pipeline in ("website", "content")}
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -668,12 +669,7 @@ class AuditRemediation:
     def _live_revision(self, repository: str, pipeline: str, sha: str, paths: set[str]) -> str | None:
         if pipeline == "website":
             # Fixed governed origin; an audit/model URL cannot choose this probe.
-            with httpx.Client(timeout=15, follow_redirects=False) as client:
-                response = client.get("https://jonathan-harris.online/release.json")
-                response.raise_for_status()
-                if len(response.content) > 65536:
-                    return None
-                current = response.json().get("commit_sha")
+            current = website_release_sha(self.cfg)
         else:
             environment = "production-zeroth-kara/aims"
             deployments = self.github("GET", f"/repos/{repository}/deployments?environment={quote(environment, safe='')}&per_page=100")

@@ -65,7 +65,7 @@ class Github:
 def setup():
     cfg = SimpleNamespace(rms_report_prefix='qa-suite/reports', r2_bucket_audits='audits',
         rms_report_max_bytes=4194304, repo_url_for=lambda _: 'https://github.com/Jonathan-Harris1975/AIMS',
-        repo_branch_for=lambda _: 'main')
+        repo_branch_for=lambda _: 'main', rams_website_egress_mode='legacy')
     storage, github = Storage(), Github()
     return AuditRemediation(cfg, storage, github, lambda _repo, _pipeline, sha, _paths: sha if github.production else None), storage, github
 
