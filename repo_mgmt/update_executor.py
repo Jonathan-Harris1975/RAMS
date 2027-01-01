@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import asyncio
 from repo_mgmt.task_budget import task_recovery_scope, claim_recovery, recovery_budget_snapshot
 
@@ -97,10 +99,10 @@ def _post_patch_sync_required(
     return pipeline_id in _WEBSITE_PIPELINES and _touches_governed_partial(patch_files)
 
 
-def _run_post_patch_sync(target_repo: Path) -> dict[str, Any]:
+def _run_post_patch_sync(target_repo: Path, sage_only: bool = False) -> dict[str, Any]:
     """Propagate changed shared partials into generated static pages."""
     commands = ["python3 scripts/inject_partials.py"]
-    result = validation_runner.run_commands(commands, cwd=target_repo)
+    result = validation_runner.run_commands(commands, cwd=target_repo, **({"sage_only": True} if sage_only else {}))
     return {
         "commands": result.commands,
         "passed": result.passed,
@@ -270,7 +272,10 @@ async def _run_task(
         task["modified_files"] = modified
 
         if _post_patch_sync_required(modified_candidates, pipeline_id):
-            sync_result = await asyncio.to_thread(_run_post_patch_sync, target_repo)
+            if getattr(cfg, "rams_sage_only_required", False):
+                sync_result = await asyncio.to_thread(_run_post_patch_sync, target_repo, True)
+            else:
+                sync_result = await asyncio.to_thread(_run_post_patch_sync, target_repo)
             task["postPatchSync"] = sync_result
             if not sync_result["passed"]:
                 logger.warning(
@@ -354,7 +359,16 @@ async def _run_task(
         message = f"rms({pipeline_id}): {task_id} - {task.get('title', 'fix')}"
         sha = git_mgr.commit(message)
         branch = git_mgr.current_branch()
-        pushed = git_mgr.push_branch(branch)
+        selected_sage = getattr(cfg, "rams_git_egress_mode", "legacy") == "sage"
+        if selected_sage:
+            full_sha = git_mgr.current_head()
+            if not re.fullmatch(r"[a-f0-9]{40}", full_sha) or not full_sha.startswith(sha):
+                raise RuntimeError("SAGE Git local commit identity mismatch")
+            task["publicationCommitSha"] = full_sha
+            task["publicationOutcome"] = "local_validated"
+            pushed = False  # one final publication after the task loop, never per task.
+        else:
+            pushed = git_mgr.push_branch(branch)
         task.update(
             status="committed",
             commit_sha=sha,

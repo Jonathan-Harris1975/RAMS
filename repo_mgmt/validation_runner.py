@@ -52,12 +52,17 @@ def _run_command(
     timeout_seconds: int,
     max_output_lines: int,
     max_output_bytes: int,
+    sage_only: bool = False,
 ) -> tuple[int, str, bool]:
     """Run one operator-configured command as explicit argv with bounded diagnostics."""
     try:
         argv = _argv_for_validation(cmd)
     except ValueError as exc:
         return 2, f"VALIDATION CONFIG ERROR: {exc}", False
+    hardened = {}
+    if sage_only:
+        from repo_mgmt.sage_only_guard import sage_only_subprocess_env
+        hardened = {"env": sage_only_subprocess_env()}
     result = run_bounded(
         argv,
         cwd=cwd,
@@ -65,6 +70,7 @@ def _run_command(
         max_output_lines=max_output_lines,
         max_output_bytes=max_output_bytes,
         output_label="validation",
+        **hardened,
     )
     return result.return_code, result.output, result.timed_out
 
@@ -76,6 +82,7 @@ def run_commands(
     *,
     max_output_lines: int = DEFAULT_MAX_OUTPUT_LINES,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    sage_only: bool = False,
 ) -> ValidationResult:
     """Run commands sequentially while bounding output retained in memory."""
     tail = ""
@@ -86,6 +93,7 @@ def run_commands(
             timeout_seconds,
             max_output_lines,
             max_output_bytes,
+            **({"sage_only": True} if sage_only else {}),
         )
         if return_code != 0:
             return ValidationResult(False, commands, tail, return_code, cmd)
@@ -107,4 +115,5 @@ def run(
         timeout_seconds=timeout_seconds or cfg.rms_validation_timeout_seconds,
         max_output_lines=cfg.rms_validation_output_max_lines,
         max_output_bytes=cfg.rms_validation_output_max_bytes,
+        **({"sage_only": True} if getattr(cfg, "rams_sage_only_required", False) else {}),
     )

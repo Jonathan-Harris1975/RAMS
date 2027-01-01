@@ -13,6 +13,7 @@ import random
 import threading
 import time
 from repo_mgmt.task_budget import claim_recovery
+from repo_mgmt.sage_model_egress import MODEL_CAPS, SAGE_MODEL_BASE, sage_model_configured
 
 from collections.abc import Mapping
 from email.utils import parsedate_to_datetime
@@ -86,8 +87,11 @@ class ModelRouter:
 
     def __init__(self, cfg: Settings) -> None:
         self._cfg = cfg
-        self._api_base = cfg.openrouter_api_base.rstrip("/")
-        self._api_key = cfg.openrouter_api_key
+        self._sage = getattr(cfg, "rams_model_egress_mode", "legacy") == "sage"
+        if self._sage and not sage_model_configured(cfg):
+            raise ModelError("SAGE model egress configuration denied")
+        self._api_base = SAGE_MODEL_BASE if self._sage else cfg.openrouter_api_base.rstrip("/")
+        self._api_key = cfg.rams_model_egress_caller_token if self._sage else cfg.openrouter_api_key
         self._primary = cfg.openrouter_primary_model
         self._secondary = cfg.openrouter_secondary_model
         self._triage_model = cfg.openrouter_triage_model
@@ -533,7 +537,7 @@ class ModelRouter:
         try:
             return self._call_sync_once(*args, service_tier="flex")
         except ModelError as exc:
-            if not self._flex_unavailable(exc):
+            if not self._flex_unavailable(exc) or (self._sage and not exc.retryable):
                 raise
             claim_recovery()
             logger.info("model_router: Flex unavailable model=%s status=%s; retrying same model on standard tier", model, exc.status_code or "unknown")
@@ -585,7 +589,8 @@ class ModelRouter:
                 return result
             except (httpx.TimeoutException, httpx.RequestError) as exc:
                 last_error = ModelError(
-                    f"Context route {route_name} request failed: {exc}", retryable=True
+                    "SAGE model request outcome uncertain" if self._sage else f"Context route {route_name} request failed: {exc}",
+                    retryable=not self._sage
                 )
                 self._record_context_route(route_name, failed=True)
                 if route_name in {"leanctx", "context_gateway"}:
@@ -628,7 +633,7 @@ class ModelRouter:
         try:
             return await self._call_async_once(*args, service_tier="flex")
         except ModelError as exc:
-            if not self._flex_unavailable(exc):
+            if not self._flex_unavailable(exc) or (self._sage and not exc.retryable):
                 raise
             claim_recovery()
             logger.info("model_router: Flex unavailable model=%s status=%s; retrying same model on standard tier", model, exc.status_code or "unknown")
@@ -672,12 +677,13 @@ class ModelRouter:
                     response = await self._get_async_client().post(
                         url, headers=route_headers, json=route_payload
                     )
-                result = self._parse_response(response, model, time.monotonic() - started)
+                result = self._parse_response(response, model, time.monotonic() - started, route_name=route_name)
                 self._record_context_route(route_name, success=True)
                 return result
             except (httpx.TimeoutException, httpx.RequestError) as exc:
                 last_error = ModelError(
-                    f"Context route {route_name} request failed: {exc}", retryable=True
+                    "SAGE model request outcome uncertain" if self._sage else f"Context route {route_name} request failed: {exc}",
+                    retryable=not self._sage
                 )
                 self._record_context_route(route_name, failed=True)
                 if route_name in {"leanctx", "context_gateway"}:
@@ -714,6 +720,8 @@ class ModelRouter:
         json_mode: bool,
         temperature: float,
     ) -> tuple[dict[str, str], dict[str, Any]]:
+        if self._sage and (model not in MODEL_CAPS or max_tokens < 1 or max_tokens > MODEL_CAPS[model]):
+            raise ModelError("SAGE model or token cap denied")
         messages: list[dict[str, str]] = []
         if system:
             messages.append({"role": "system", "content": system})
@@ -730,6 +738,8 @@ class ModelRouter:
                 "data_collection": self._cfg.rms_openrouter_data_collection,
             },
         }
+        if self._sage:
+            payload["provider"]["zdr"] = True
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
             provider = payload["provider"]
@@ -740,7 +750,7 @@ class ModelRouter:
             "Content-Type": "application/json",
             "X-Title": self._cfg.openrouter_app_name,
         }
-        if self._cfg.openrouter_http_referer.strip():
+        if not self._sage and self._cfg.openrouter_http_referer.strip():
             headers["HTTP-Referer"] = self._cfg.openrouter_http_referer.strip()
         if self._cfg.rms_openrouter_log_prompts:
             logger.debug("model_router: prompt logging enabled length=%d", len(prompt))
@@ -759,6 +769,13 @@ class ModelRouter:
             self._cfg.rms_context_fallback_providers,
         )
         for route_name in order:
+            if self._sage and getattr(self._cfg, "rams_sage_only_required", False) and route_name == "headroom":
+                # The pinned Headroom dependency has unproven offline
+                # tokenizer loading; strict activation never imports it.
+                # The existing deterministic local route remains available.
+                continue
+            if self._sage and route_name in {"leanctx", "context_gateway", "openrouter"}:
+                continue  # No external proxy or remote compression plugin in SAGE mode.
             if route_name == "leanctx":
                 base = self._cfg.rms_leanctx_base_url.strip().rstrip("/")
                 if not base:
@@ -973,6 +990,13 @@ class ModelRouter:
         *,
         route_name: str = "openrouter",
     ) -> str:
+        if self._sage:
+            marker = response.headers.get("x-sage-model-result")
+            if response.status_code == 429 and marker == "retryable_rejection":
+                raise ModelError("SAGE provider rate-limit rejection", status_code=429,
+                                 retryable=True, retry_after_seconds=_retry_after_seconds(response))
+            if response.status_code != 200 or marker != "ok" or len(response.content) > 262144:
+                raise ModelError("SAGE model outcome uncertain or denied", retryable=False)
         if response.status_code in _RETRY_STATUSES:
             raise ModelError(
                 f"Retryable HTTP {response.status_code} from {requested_model}: {response.text[:200]}",
@@ -1017,6 +1041,8 @@ class ModelRouter:
             if configured and configured[1]
             else "OPENROUTER_API_KEY"
         )
+        if self._sage:
+            key_env = "RAMS_MODEL_EGRESS_CALLER_TOKEN"
         credential_source = f"{route_name}:{key_env}"
         logged_sources: set[str] = getattr(self, "_logged_credential_sources", set())
         if credential_source not in logged_sources:
@@ -1134,18 +1160,18 @@ class ModelRouter:
         if self._sync_client is None:
             with self._client_lock:
                 if self._sync_client is None:
-                    self._sync_client = httpx.Client(
-                        timeout=self._timeout, limits=self._limits
-                    )
+                    self._sync_client = (httpx.Client(timeout=self._timeout, limits=self._limits,
+                                      trust_env=False, follow_redirects=False)
+                                         if self._sage else httpx.Client(timeout=self._timeout, limits=self._limits))
         return self._sync_client
 
     def _get_async_client(self) -> httpx.AsyncClient:
         if self._async_client is None:
             with self._client_lock:
                 if self._async_client is None:
-                    self._async_client = httpx.AsyncClient(
-                        timeout=self._timeout, limits=self._limits
-                    )
+                    self._async_client = (httpx.AsyncClient(timeout=self._timeout, limits=self._limits,
+                                      trust_env=False, follow_redirects=False)
+                                         if self._sage else httpx.AsyncClient(timeout=self._timeout, limits=self._limits))
         return self._async_client
 
     def close(self) -> None:

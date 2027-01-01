@@ -87,12 +87,17 @@ class Settings(BaseSettings):
     r2_endpoint: str = "https://3fb60a7136e950a7ec74959b45e4635e.r2.cloudflarestorage.com"
     r2_access_key_id: str = ""
     r2_secret_access_key: str = ""
+    rams_sage_only_required: bool = False
+    rams_r2_egress_mode: Literal["legacy", "sage"] = "legacy"
+    rams_r2_egress_caller_token: str = Field(default="", repr=False)
     r2_region: str = "auto"
     r2_bucket_audits: str = "audits"
     r2_public_base_url_audits: str = "https://pub-f6b6cfd7d07e46f695d08e4a8dc3bd6b.r2.dev"
     # ── OpenRouter ─────────────────────────────────────────────────────────
     openrouter_api_base: str = "https://openrouter.ai/api/v1"
     openrouter_api_key: str = ""
+    rams_model_egress_mode: Literal["legacy", "sage"] = "legacy"
+    rams_model_egress_caller_token: str = Field(default="", repr=False)
     openrouter_primary_model: str = "openai/gpt-5.6-luna"
     openrouter_secondary_model: str = "openai/gpt-6.1-terra"
     openrouter_triage_model: str = "openai/gpt-5.6-luna"
@@ -201,7 +206,13 @@ class Settings(BaseSettings):
     rms_aims_repo_branch: str = "main"
     github_token: str | None = None
     rms_github_token: str | None = None
+    rams_git_egress_mode: Literal["legacy", "sage"] = "legacy"
+    rams_git_read_caller_token: str = Field(default="", repr=False)
+    rams_git_write_caller_token: str = Field(default="", repr=False)
+    rams_git_creation_enabled: bool = False
     rms_github_api_base: str = "https://api.github.com"
+    rams_github_egress_mode: Literal["legacy", "sage"] = "legacy"
+    rams_github_egress_caller_token: str = Field(default="", repr=False)
     rms_github_api_timeout_seconds: float = Field(default=20.0, ge=3.0, le=60.0)
     rms_github_api_max_retries: int = Field(default=2, ge=0, le=4)
 
@@ -288,6 +299,11 @@ class Settings(BaseSettings):
     rms_release_id: str = ""
     ops_alert_webhook_url: str = ""
     ops_alert_webhook_token: str = ""
+    ops_alert_sage_enabled: bool = False
+    ops_alert_sage_token: str = Field(default="", repr=False)
+    # Selected SAGE egress never falls back to the former direct provider.
+    rams_website_egress_mode: Literal["legacy", "sage"] = "legacy"
+    rams_website_egress_caller_token: str = Field(default="", repr=False)
     ops_alert_timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
 
     rms_report_prefix: str = "qa-suite/reports"
@@ -337,6 +353,7 @@ class Settings(BaseSettings):
         "rms_engineering_council_enabled",
         "rms_engineering_council_expert_enabled",
         "rms_temp_cleanup_enabled",
+        "ops_alert_sage_enabled",
         mode="before",
     )
     @classmethod
@@ -412,6 +429,19 @@ class Settings(BaseSettings):
             "RMS_WEBSITE_REPO_PATH": self.rms_website_repo_path,
             "RMS_AIMS_REPO_PATH": self.aims_repo_path_value,
         }
+        if self.rams_git_egress_mode == "sage":
+            required["RAMS_GIT_READ_CALLER_TOKEN"] = self.rams_git_read_caller_token
+            if self.rams_git_creation_enabled:
+                required["RAMS_GIT_WRITE_CALLER_TOKEN"] = self.rams_git_write_caller_token
+        if self.rams_github_egress_mode == "sage":
+            required["RAMS_GITHUB_EGRESS_CALLER_TOKEN"] = self.rams_github_egress_caller_token
+        if self.rams_model_egress_mode == "sage":
+            required.pop("OPENROUTER_API_KEY")
+            required["RAMS_MODEL_EGRESS_CALLER_TOKEN"] = self.rams_model_egress_caller_token
+        if self.rams_r2_egress_mode == "sage":
+            for name in ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+                required.pop(name)
+            required["RAMS_R2_EGRESS_CALLER_TOKEN"] = self.rams_r2_egress_caller_token
         if self.rms_repo_bootstrap_enabled:
             required.update(
                 {
@@ -427,7 +457,7 @@ class Settings(BaseSettings):
         if self.rms_create_pr and not self.rms_push_enabled:
             missing.append("RMS_PUSH_ENABLED=true (required when RMS_CREATE_PR=true)")
         if self.rms_push_enabled or self.rms_create_pr:
-            if not _configured_value(self.github_token_value):
+            if self.rams_git_egress_mode != "sage" and not _configured_value(self.github_token_value):
                 missing.append("RMS_GITHUB_TOKEN/GITHUB_TOKEN (GitHub write token)")
             for name, value in (
                 ("RMS_WEBSITE_REPO_URL", self.rms_website_repo_url),
@@ -442,6 +472,11 @@ class Settings(BaseSettings):
             raise ConfigurationError(
                 f"Missing required configuration fields: {', '.join(missing)}"
             )
+        if self.rams_sage_only_required:
+            from repo_mgmt.sage_only_guard import sage_only_errors
+            errors = sage_only_errors(self)
+            if errors:
+                raise ConfigurationError("SAGE-only application configuration denied: " + ", ".join(errors))
         return self
 
     @property

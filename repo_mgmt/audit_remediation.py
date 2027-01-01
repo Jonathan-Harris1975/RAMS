@@ -18,6 +18,7 @@ import httpx
 
 from repo_mgmt.github_pr import GitHubPullRequestError, parse_github_repo
 from repo_mgmt.issue_normaliser import website_rendered_header_scope
+from repo_mgmt.sage_website_egress import website_release_sha
 
 _LOCKS = {pipeline: threading.RLock() for pipeline in ("website", "content")}
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -72,6 +73,14 @@ class AuditRemediation:
         self.live_revision = live_revision or self._live_revision
 
     def _github(self, method: str, path: str, body: Any = None) -> Any:
+        if getattr(self.cfg, "rams_github_egress_mode", "legacy") == "sage":
+            from repo_mgmt.sage_github_egress import request, sage_github_configured
+            if not sage_github_configured(self.cfg):
+                raise GitHubPullRequestError("SAGE GitHub identity denied")
+            response = request(self.cfg.rams_github_egress_caller_token, method, path,
+                               timeout=self.cfg.rms_github_api_timeout_seconds, body=body)
+            response.raise_for_status()
+            return response.json() if response.content else None
         # All paths originate in configured repository identities, never audit URLs.
         with httpx.Client(timeout=self.cfg.rms_github_api_timeout_seconds, follow_redirects=False) as client:
             response = client.request(method, f"{self.cfg.rms_github_api_base.rstrip('/')}{path}", json=body,
@@ -79,6 +88,20 @@ class AuditRemediation:
                                                "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
             response.raise_for_status()
             return response.json() if response.content else None
+
+    def _dispatch(self, state: dict[str, Any], batch: dict[str, Any], root: str, repository: str) -> None:
+        body = {"event_type": "rams-audit-remediation",
+                "client_payload": {"plan_key": batch["planKey"], "repository": repository}}
+        if getattr(self.cfg, "rams_github_egress_mode", "legacy") != "sage":
+            self.github("POST", f"/repos/{repository}/dispatches", body)
+            return
+        # Persist uncertain before the POST. A lost response or process crash
+        # cannot silently turn back into a new dispatch on a later sweep.
+        batch["sageDispatchOutcome"] = "uncertain"
+        self.write(f"{root}/state.json", state)
+        self.github("POST", f"/repos/{repository}/dispatches", body)
+        batch["sageDispatchOutcome"] = "accepted"
+        self.write(f"{root}/state.json", state)
 
     def read(self, key: str) -> dict[str, Any]:
         value = json.loads(self.r2.get_object_limited(self.cfg.r2_bucket_audits, key, self.cfg.rms_report_max_bytes))
@@ -542,8 +565,7 @@ class AuditRemediation:
             # Persist before an external event. Duplicate repository events are
             # fenced by the target worker's create-once provider reservation.
             self.write(f"{root}/state.json", state)
-            self.github("POST", f"/repos/{repository}/dispatches", {"event_type": "rams-audit-remediation",
-                         "client_payload": {"plan_key": plan_key, "repository": repository}})
+            self._dispatch(state, batch, root, repository)
         plan = self.read(batch["planKey"])
         receipt_key = batch["planKey"].removesuffix(".json") + "/dispatch.json"
         try:
@@ -569,24 +591,31 @@ class AuditRemediation:
             batch["status"], state["status"] = "attention_required", "attention_required"
             batch["blocker"] = receipt.get("reason") or "provider dispatch rejected"
             return
-        if receipt and receipt.get("status") == "configuration_pending":
+        configuration_pending = bool(receipt and receipt.get("status") == "configuration_pending")
+        if receipt and configuration_pending:
             batch["blocker"] = receipt.get("reason")
             receipt = None  # no external request was reserved; bounded event retries remain safe
         if receipt:
             batch["status"] = "repairing"
         elif time.time() - batch["dispatchRequestedAt"] > 300:
-            if pipeline == "website" and any(website_rendered_header_scope(row)[0] for row in plan["tasks"]):
-                state["status"] = "attention_required"
-                batch["blocker"] = "immutable plan targets a generated shared header; replan against source"
-                return
-            attempts = batch.get("eventAttempts", 1)
-            if attempts >= 5:
-                state["status"], batch["blocker"] = "attention_required", "target workflow did not acknowledge five bounded dispatch events"
-                return
-            batch["eventAttempts"], batch["dispatchRequestedAt"] = attempts + 1, time.time()
-            self.write(f"{root}/state.json", state)
-            self.github("POST", f"/repos/{repository}/dispatches", {"event_type": "rams-audit-remediation",
-                         "client_payload": {"plan_key": batch["planKey"], "repository": repository}})
+            if (getattr(self.cfg, "rams_github_egress_mode", "legacy") == "sage"
+                    and (batch.get("sageDispatchOutcome") != "accepted" or not configuration_pending
+                         or self.r2.object_exists(self.cfg.r2_bucket_audits,
+                                                  batch["planKey"].removesuffix(".json") + "/provider-reservation.json"))):
+                batch["blocker"] = "SAGE dispatch uncertain or unacknowledged; no automatic replay"
+                # Read existing PR evidence below; do not issue another event.
+            else:
+                if pipeline == "website" and any(website_rendered_header_scope(row)[0] for row in plan["tasks"]):
+                    state["status"] = "attention_required"
+                    batch["blocker"] = "immutable plan targets a generated shared header; replan against source"
+                    return
+                attempts = batch.get("eventAttempts", 1)
+                if attempts >= 5:
+                    state["status"], batch["blocker"] = "attention_required", "target workflow did not acknowledge five bounded dispatch events"
+                    return
+                batch["eventAttempts"], batch["dispatchRequestedAt"] = attempts + 1, time.time()
+                self.write(f"{root}/state.json", state)
+                self._dispatch(state, batch, root, repository)
         head = quote(repository.split('/')[0] + ':' + batch['branch'], safe='')
         prs = self.github("GET", f"/repos/{repository}/pulls?state=all&head={head}&per_page=10")
         if not isinstance(prs, list) or len(prs) > 1:
@@ -668,12 +697,7 @@ class AuditRemediation:
     def _live_revision(self, repository: str, pipeline: str, sha: str, paths: set[str]) -> str | None:
         if pipeline == "website":
             # Fixed governed origin; an audit/model URL cannot choose this probe.
-            with httpx.Client(timeout=15, follow_redirects=False) as client:
-                response = client.get("https://jonathan-harris.online/release.json")
-                response.raise_for_status()
-                if len(response.content) > 65536:
-                    return None
-                current = response.json().get("commit_sha")
+            current = website_release_sha(self.cfg)
         else:
             environment = "production-zeroth-kara/aims"
             deployments = self.github("GET", f"/repos/{repository}/deployments?environment={quote(environment, safe='')}&per_page=100")

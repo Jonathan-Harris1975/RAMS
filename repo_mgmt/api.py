@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from repo_mgmt.sage_git_transport import sage_git_profile
+
 import asyncio
 import hashlib
 import json
@@ -60,7 +62,7 @@ def _runtime_is_nonproduction() -> bool:
 @asynccontextmanager
 async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
     """Initialise local state and close clients within Koyeb shutdown handling."""
-    global _shutting_down, _model_router, _r2_monitor_task
+    global _shutting_down, _model_router, _r2_monitor_task, _cfg, _cfg_error
     _shutting_down = False
     cfg = _get_cfg()
     if cfg is None or not _usable_secret(cfg.rms_api_key):
@@ -79,7 +81,14 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
             restored = await asyncio.to_thread(restore_pinned_model_defaults, cfg, r2)
             if not restored.get("ok"):
                 logger.warning("rms-api: model governance restore failed: %s", restored.get("error"))
-        _r2_monitor_task = asyncio.create_task(_r2_monitor_loop(cfg))
+            if getattr(cfg, "rams_sage_only_required", False):
+                from repo_mgmt.sage_only_guard import sage_only_errors
+                if not restored.get("ok") or sage_only_errors(cfg):
+                    _cfg = None
+                    _cfg_error = "SAGE-only application guard denied model governance restore"
+                    cfg = None
+        if cfg is not None:
+            _r2_monitor_task = asyncio.create_task(_r2_monitor_loop(cfg))
     remediation_task = None
     if cfg is not None and _r2_configured(cfg) and process_local_idempotency_safe(cfg):
         remediation_task = asyncio.create_task(_audit_remediation_loop(cfg))
@@ -248,6 +257,9 @@ def _r2_configured(cfg: Settings | None) -> bool:
     """Return True when required R2 configuration values are present."""
     if cfg is None:
         return False
+    if cfg.rams_r2_egress_mode == "sage":
+        from repo_mgmt.sage_r2_client import sage_r2_configured
+        return sage_r2_configured(cfg)
     return all(
         [
             cfg.r2_endpoint.startswith(("http://", "https://")),
@@ -315,12 +327,16 @@ async def _r2_monitor_loop(cfg: Settings) -> None:
         await asyncio.sleep(cfg.rms_r2_verify_interval_seconds)
 
 
-def _version_output(command: str) -> tuple[bool, str]:
+def _version_output(command: str, sage_only: bool = False) -> tuple[bool, str]:
     """Run a runtime binary version check and return safe public output."""
     binary = command.split()[0]
     if shutil.which(binary) is None:
         return False, f"{binary} not found"
     try:
+        hardened: dict[str, Any] = {}
+        if sage_only:
+            from repo_mgmt.sage_only_guard import sage_only_subprocess_env
+            hardened = {"env": sage_only_subprocess_env()}
         result = subprocess.run(
             command.split(),
             text=True,
@@ -328,6 +344,7 @@ def _version_output(command: str) -> tuple[bool, str]:
             stderr=subprocess.STDOUT,
             check=False,
             timeout=10,
+            **hardened,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False, "Command execution failed"
@@ -352,10 +369,11 @@ def _validation_runtime_details() -> dict[str, object]:
     now = time.monotonic()
     if _runtime_details_cache is not None and now - _runtime_details_cache[0] < ttl:
         return dict(_runtime_details_cache[1])
-    python_ok, python_version = _version_output("python --version")
-    git_ok, git_version = _version_output("git --version")
-    node_ok, node_version = _version_output("node --version")
-    npm_ok, npm_version = _version_output("npm --version")
+    options = {"sage_only": True} if cfg is not None and getattr(cfg, "rams_sage_only_required", False) else {}
+    python_ok, python_version = _version_output("python --version", **options)
+    git_ok, git_version = _version_output("git --version", **options)
+    node_ok, node_version = _version_output("node --version", **options)
+    npm_ok, npm_version = _version_output("npm --version", **options)
     node_ok = node_ok and _node_major_ok(node_version)
     details: dict[str, object] = {
         "ready": python_ok and git_ok and node_ok and npm_ok,
@@ -372,6 +390,9 @@ def _model_router_ready(cfg: Settings | None) -> bool:
     """Return True when model-router settings are present and syntactically usable."""
     if cfg is None:
         return False
+    if cfg.rams_model_egress_mode == "sage":
+        from repo_mgmt.sage_model_egress import sage_model_configured
+        return sage_model_configured(cfg)
     return all(
         [
             cfg.openrouter_api_base.startswith(("http://", "https://")),
@@ -503,11 +524,19 @@ def _dependency_details() -> dict[str, object]:
     github_write_ready = True
     if cfg is not None and (cfg.rms_push_enabled or cfg.rms_create_pr):
         github_write_ready = bool(
-            _usable_secret(cfg.github_token_value)
+            (_usable_secret(cfg.github_token_value) or cfg.rams_git_egress_mode == "sage")
             and _usable_secret(cfg.rms_website_repo_url)
             and _usable_secret(cfg.rms_aims_repo_url)
             and cfg.rms_github_api_base.startswith("https://")
         )
+    if cfg is not None and cfg.rams_git_egress_mode == "sage":
+        try:
+            github_write_ready = github_write_ready and all(sage_git_profile(cfg, lane) is not None for lane in ("website", "content"))
+        except ValueError:
+            github_write_ready = False
+    if cfg is not None and cfg.rams_github_egress_mode == "sage":
+        from repo_mgmt.sage_github_egress import sage_github_configured
+        github_write_ready = github_write_ready and sage_github_configured(cfg)
     single_worker_mode = bool(
         cfg is not None
         and cfg.rms_single_worker_mode
@@ -546,6 +575,15 @@ def _dependency_details() -> dict[str, object]:
         "runtime": validation_runtime,
     }
     errors: dict[str, str] = {}
+    if cfg is not None and getattr(cfg, "rams_sage_only_required", False):
+        from repo_mgmt.sage_only_guard import sage_only_errors
+        guard_errors = sage_only_errors(cfg)
+        deps["sage_only_config_ready"] = not guard_errors
+        deps["sageOnly"] = {"applicationConfigVerified": not guard_errors,
+                            "hostEgressRestrictionProven": False,
+                            "thirdPartyHeadroomImportDisabled": True}
+        if guard_errors:
+            errors["sage_only"] = ", ".join(guard_errors)
     if _cfg_error:
         errors["config"] = _cfg_error
     if _r2_error:
@@ -663,6 +701,10 @@ def _admit_request(pipeline_id: PipelineId, requested: bool | None) -> bool:
             "configuration unavailable",
             {"dependencies": _dependency_details()},
         )
+    if getattr(cfg, "rams_sage_only_required", False):
+        from repo_mgmt.sage_only_guard import sage_only_errors
+        if sage_only_errors(cfg):
+            raise AdmissionError(503, "SAGE-only application guard denied admission", {})
     free_mb = _disk_free_mb(FilePath(cfg.rms_repo_base_dir))
     if free_mb < cfg.rms_min_free_disk_mb:
         raise AdmissionError(
@@ -728,6 +770,7 @@ def _admit_request(pipeline_id: PipelineId, requested: bool | None) -> bool:
         cfg.github_token_value,
         cfg.rms_git_timeout_seconds,
         cfg.rms_git_output_max_bytes,
+        **({"sage_profile": sage_git_profile(cfg, pipeline_id)} if getattr(cfg, "rams_git_egress_mode", "legacy") == "sage" else {}),
     )
     if not git_mgr.is_git_repo():
         raise AdmissionError(
@@ -772,7 +815,8 @@ def _claim_live_operation(
     ).encode()).hexdigest()
     manager = GitManager(cfg.repo_path_for(pipeline_id), cfg.rms_qa_branch_prefix,
                          cfg.rms_push_enabled, cfg.github_token_value,
-                         cfg.rms_git_timeout_seconds, cfg.rms_git_output_max_bytes)
+                         cfg.rms_git_timeout_seconds, cfg.rms_git_output_max_bytes,
+                         **({"sage_profile": sage_git_profile(cfg, pipeline_id)} if getattr(cfg, "rams_git_egress_mode", "legacy") == "sage" else {}))
     source_sha = manager.current_head().strip().lower()
     if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
         raise AdmissionError(503, "target repository SHA unavailable", {"retryable": False})
@@ -810,6 +854,15 @@ def _claim_live_operation(
             terminal = json.loads(r2.get_object_limited(cfg.r2_bucket_audits, claim["resultKey"], 64 * 1024))
         except R2Error:
             terminal = None
+        publication_evidence = None
+        if (getattr(cfg, "rams_git_egress_mode", "legacy") == "sage"
+                and (not isinstance(terminal, dict) or terminal.get("terminalResult") not in {"completed", "awaiting_remediation"})):
+            from repo_mgmt.sage_git_publication import reconcile_existing_publication
+            publication_evidence = reconcile_existing_publication(
+                cfg, r2, pipeline_id, saved_run_id, str(previous.get("targetSha") or "")
+            )
+        if publication_evidence is not None:
+            details["gitPublicationEvidence"] = publication_evidence
         if (isinstance(terminal, dict) and terminal.get("operationId") == operation_id
                 and terminal.get("runId") == saved_run_id
                 and terminal.get("requestDigest") == request_digest

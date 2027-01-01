@@ -324,3 +324,21 @@ def test_council_retry_is_hard_capped_at_two_on_technical_failure(settings) -> N
     assert result["route"] == "council-failure"
     assert len(runs) == 2
     assert council_mock.await_count == 2
+
+
+def test_sage_mode_preserves_validated_local_commit_without_per_task_push(
+    settings, mock_router, sample_audit, tmp_path: Path
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    gm = init_git_repo(repo)
+    settings.rams_git_egress_mode = "sage"
+    base = gm.current_head()
+    with patch("repo_mgmt.update_executor.validation_runner.run",
+               return_value=ValidationResult(True, ["true"], "ok")), patch.object(gm, "push_branch") as push:
+        result = run_executor(issue(sample_audit), repo, settings, mock_router, gm, False)
+    push.assert_not_called()
+    assert result["status"] == "committed"
+    assert result["phase4cGate"]["ok"] is True
+    assert result["publicationCommitSha"] == gm.current_head() != base
+    assert result["pushed"] is False and result["publicationOutcome"] == "local_validated"
