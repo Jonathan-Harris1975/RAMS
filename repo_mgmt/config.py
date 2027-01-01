@@ -457,7 +457,7 @@ class Settings(BaseSettings):
         if self.rms_create_pr and not self.rms_push_enabled:
             missing.append("RMS_PUSH_ENABLED=true (required when RMS_CREATE_PR=true)")
         if self.rms_push_enabled or self.rms_create_pr:
-            if self.rams_git_egress_mode != "sage" and not _configured_value(self.github_token_value):
+            if self.rams_github_egress_mode != "sage" and not _configured_value(self.github_token_value):
                 missing.append("RMS_GITHUB_TOKEN/GITHUB_TOKEN (GitHub write token)")
             for name, value in (
                 ("RMS_WEBSITE_REPO_URL", self.rms_website_repo_url),

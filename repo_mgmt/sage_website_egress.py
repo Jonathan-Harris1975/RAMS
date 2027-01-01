@@ -29,12 +29,19 @@ def website_release_sha(cfg: Settings) -> str | None:
     if cfg.rams_website_egress_mode == "legacy":
         # Existing direct provider remains available only during the unselected
         # migration phase; selected SAGE failures never enter this branch.
-        with httpx.Client(timeout=15, follow_redirects=False) as client:
-            response = client.get(_LEGACY_URL)
-            response.raise_for_status()
-            if len(response.content) > 65536:
-                return None
-            return response.json().get("commit_sha")
+        try:
+            with httpx.Client(timeout=15, follow_redirects=False, trust_env=False) as client:
+                response = client.get(_LEGACY_URL)
+                response.raise_for_status()
+                if len(response.content) > 65536:
+                    return None
+                data = response.json()
+                if not isinstance(data, dict) or set(data) != {"commit_sha"}:
+                    return None
+                sha = data.get("commit_sha")
+                return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
+        except (httpx.HTTPError, ValueError):
+            return None
     if cfg.rams_website_egress_mode != "sage":
         return None
     token = cfg.rams_website_egress_caller_token
