@@ -201,12 +201,18 @@ def create_or_get_pull_request(
         "User-Agent": "RAMS/1.1",
     }
     owns_client = client is None
-    if client is not None:
-        http = client
-    elif sage_token is not None:
-        http = httpx.Client(timeout=timeout_seconds, follow_redirects=False, trust_env=False)
+    if sage_token is not None:
+        if client is not None and "authorization" in client.headers:
+            # Never reuse a client carrying auth headers (e.g. a legacy token)
+            # that could be forwarded to the SAGE gateway.
+            owns_client = True
+            http = httpx.Client(timeout=timeout_seconds, follow_redirects=False, trust_env=False)
+        else:
+            http = client if client is not None else httpx.Client(
+                timeout=timeout_seconds, follow_redirects=False, trust_env=False)
     else:
-        http = httpx.Client(timeout=timeout_seconds, headers=headers, follow_redirects=False)
+        http = client or httpx.Client(
+            timeout=timeout_seconds, headers=headers, follow_redirects=False)
     def resolved(payload: dict[str, object], *, created: bool) -> PullRequestResult:
         result = _to_result(payload, created=created)
         if sage_token is not None and (result.base != base_branch or result.head != head_branch

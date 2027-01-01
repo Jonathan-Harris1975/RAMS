@@ -125,3 +125,44 @@ def test_streaming_receipt_budget_without_advertised_length(monkeypatch):
     ))
     assert website_release_sha(settings()) is None
     assert [str(call.url) for call in calls] == [_URL]
+
+
+@pytest.mark.parametrize("payload", [
+    [],
+    "commit_sha",
+    123,
+    None,
+    {"other": _SHA},
+    {"commit_sha": "A" * 40},
+    {"commit_sha": 123},
+])
+def test_legacy_receipt_rejects_ambiguous_or_invalid_shapes(monkeypatch, payload):
+    calls = client_fixture(monkeypatch, httpx.Response(
+        200, json=payload, headers={"Content-Type": "application/json"}
+    ))
+    assert website_release_sha(settings(rams_website_egress_mode="legacy")) is None
+    assert [str(call.url) for call in calls] == ["https://jonathan-harris.online/release.json"]
+
+
+def test_legacy_malformed_json_returns_none(monkeypatch):
+    calls = client_fixture(monkeypatch, httpx.Response(
+        200, text="not json", headers={"Content-Type": "application/json"}
+    ))
+    assert website_release_sha(settings(rams_website_egress_mode="legacy")) is None
+    assert [str(call.url) for call in calls] == ["https://jonathan-harris.online/release.json"]
+
+
+def test_legacy_redirect_is_not_followed(monkeypatch):
+    calls = client_fixture(monkeypatch, httpx.Response(
+        301, headers={"Location": "https://outside.invalid/"}
+    ))
+    assert website_release_sha(settings(rams_website_egress_mode="legacy")) is None
+    assert [str(call.url) for call in calls] == ["https://jonathan-harris.online/release.json"]
+
+
+def test_legacy_valid_receipt_accepts_additional_fields_and_disconnects_client(monkeypatch):
+    calls = client_fixture(monkeypatch, httpx.Response(
+        200, json={"commit_sha": _SHA, "ignored_legacy_field": 1}
+    ))
+    assert website_release_sha(settings(rams_website_egress_mode="legacy")) == _SHA
+    assert [str(call.url) for call in calls] == ["https://jonathan-harris.online/release.json"]

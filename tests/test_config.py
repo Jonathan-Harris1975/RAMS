@@ -229,6 +229,44 @@ def test_push_and_auto_pr_production_configuration_loads() -> None:
     assert cfg.repo_branch_for("website") == "main"
 
 
+def test_git_sage_does_not_skip_github_token_when_github_is_legacy() -> None:
+    env = _complete_env(
+        RMS_PUSH_ENABLED="true",
+        RMS_CREATE_PR="true",
+        RAMS_GIT_EGRESS_MODE="sage",
+        RAMS_GITHUB_EGRESS_MODE="legacy",
+        RAMS_GIT_CREATION_ENABLED="true",
+        RAMS_GIT_READ_CALLER_TOKEN="r" * 43,
+        RAMS_GIT_WRITE_CALLER_TOKEN="w" * 43,
+        RMS_WEBSITE_REPO_URL="https://github.com/example/site.git",
+        RMS_AIMS_REPO_URL="https://github.com/example/aims.git",
+    )
+    with patch.dict(os.environ, env, clear=True):
+        with pytest.raises(ConfigurationError) as exc_info:
+            Settings()
+    assert "RMS_GITHUB_TOKEN/GITHUB_TOKEN" in str(exc_info.value)
+
+
+def test_github_sage_identity_is_accepted_without_legacy_token() -> None:
+    env = _complete_env(
+        RMS_PUSH_ENABLED="true",
+        RMS_CREATE_PR="true",
+        RAMS_GIT_EGRESS_MODE="sage",
+        RAMS_GITHUB_EGRESS_MODE="sage",
+        RAMS_GIT_CREATION_ENABLED="true",
+        RAMS_GIT_READ_CALLER_TOKEN="r" * 43,
+        RAMS_GIT_WRITE_CALLER_TOKEN="w" * 43,
+        RAMS_GITHUB_EGRESS_CALLER_TOKEN="g" * 43,
+        RMS_WEBSITE_REPO_URL="https://github.com/example/site.git",
+        RMS_AIMS_REPO_URL="https://github.com/example/aims.git",
+    )
+    with patch.dict(os.environ, env, clear=True):
+        cfg = Settings()
+    assert cfg.github_token_value is None
+    assert cfg.rms_push_enabled is True
+    assert cfg.rms_create_pr is True
+
+
 def test_website_issue_limit_defaults_to_bounded_micro_surgery() -> None:
     with patch.dict(os.environ, _complete_env(), clear=True):
         cfg = Settings()

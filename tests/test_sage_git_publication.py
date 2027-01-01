@@ -4,11 +4,13 @@ import json
 import subprocess
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from repo_mgmt.config import Settings
 from repo_mgmt.git_manager import GitManager, BranchSafetyError
 from repo_mgmt.sage_git_transport import sage_git_profile
-from repo_mgmt.sage_git_publication import publish_validated_branch, reconcile_existing_publication
+from repo_mgmt.sage_git_publication import (_read_main, _read_ref, publish_validated_branch,
+                                           reconcile_existing_publication)
 
 BASE = "a"*40
 ONE = "b"*40
@@ -221,3 +223,96 @@ def test_pipeline_orders_all_task_commits_then_single_push_then_pr():
     assert report.error is None
     assert report.summary["commitsPushed"] == 2
     assert order == ["commit-one", "commit-two", "push", "pr"]
+
+
+def _full_commit(sha: str) -> dict:
+    return {
+        "sha": sha,
+        "node_id": "C" + sha[:39],
+        "commit": {
+            "author": {"name": "RAMS", "email": "rams@example.invalid", "date": "2027-01-01T00:00:00Z"},
+            "committer": {"name": "RAMS", "email": "rams@example.invalid", "date": "2027-01-01T00:00:00Z"},
+            "message": "test",
+            "tree": {"sha": BASE, "url": f"https://api.github.com/repos/example/repo/git/trees/{BASE}"},
+        },
+        "author": {"name": "RAMS", "email": "rams@example.invalid", "date": "2027-01-01T00:00:00Z"},
+        "committer": {"name": "RAMS", "email": "rams@example.invalid", "date": "2027-01-01T00:00:00Z"},
+        "parents": [{"sha": BASE, "url": f"https://api.github.com/repos/example/repo/commits/{BASE}"}],
+        "url": f"https://api.github.com/repos/example/repo/commits/{sha}",
+        "html_url": f"https://github.com/example/repo/commit/{sha}",
+        "comments_url": f"https://api.github.com/repos/example/repo/commits/{sha}/comments",
+    }
+
+
+def _full_ref(branch: str, sha: str) -> dict:
+    return {
+        "ref": f"refs/heads/{branch}",
+        "node_id": "R" + sha[:39],
+        "url": f"https://api.github.com/repos/example/repo/git/refs/heads/{branch}",
+        "object": {
+            "sha": sha,
+            "type": "commit",
+            "url": f"https://api.github.com/repos/example/repo/commits/{sha}",
+            "tarball_url": f"https://api.github.com/repos/example/repo/tarball/{sha}",
+            "git_url": f"https://api.github.com/repos/example/repo/git/trees/{sha}",
+            "html_url": f"https://github.com/example/repo/commit/{sha}",
+        },
+    }
+
+
+def test_read_main_accepts_full_github_commit_object(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "repo_mgmt.sage_git_publication.request",
+        lambda *args, **kwargs: httpx.Response(200, json=_full_commit(ONE)),
+    )
+    assert _read_main(config(), "example/repo") == ONE
+
+
+def test_read_ref_accepts_full_github_ref_object(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "repo_mgmt.sage_git_publication.request",
+        lambda *args, **kwargs: httpx.Response(200, json=_full_ref(BRANCH, TWO)),
+    )
+    assert _read_ref(config(), "example/repo", BRANCH) == TWO
+
+
+def test_read_main_404_is_not_retried(monkeypatch) -> None:
+    calls = []
+
+    def fake_request(*args, **kwargs):
+        calls.append(1)
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr("repo_mgmt.sage_git_publication.request", fake_request)
+    monkeypatch.setattr("repo_mgmt.sage_git_publication.time.sleep",
+                        lambda _: pytest.fail("404 must not retry"))
+    assert _read_main(config(), "example/repo") is None
+    assert len(calls) == 1
+
+
+def test_read_main_retries_transient_503_then_accepts_full_commit(monkeypatch) -> None:
+    calls = []
+
+    def fake_request(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"message": "transient"})
+        return httpx.Response(200, json=_full_commit(ONE))
+
+    monkeypatch.setattr("repo_mgmt.sage_git_publication.request", fake_request)
+    monkeypatch.setattr("repo_mgmt.sage_git_publication.time.sleep", lambda _: None)
+    assert _read_main(config(), "example/repo") == ONE
+    assert len(calls) == 2
+
+
+def test_read_main_returns_none_after_persistent_503(monkeypatch) -> None:
+    calls = []
+
+    def fake_request(*args, **kwargs):
+        calls.append(1)
+        return httpx.Response(503, json={"message": "unavailable"})
+
+    monkeypatch.setattr("repo_mgmt.sage_git_publication.request", fake_request)
+    monkeypatch.setattr("repo_mgmt.sage_git_publication.time.sleep", lambda _: None)
+    assert _read_main(config(), "example/repo") is None
+    assert len(calls) == max(1, config().rms_github_api_max_retries) + 1

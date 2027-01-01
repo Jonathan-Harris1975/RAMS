@@ -10,7 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from typing import Any
+
+import httpx
 
 from repo_mgmt.config import PipelineId, Settings
 from repo_mgmt.git_manager import GitManager
@@ -35,39 +38,63 @@ def _exact_record(r2: Any, bucket: str, key: str, record: dict[str, Any]) -> boo
         return False
 
 
-def _read_main(cfg: Settings, repository: str) -> str | None:
-    try:
-        response = request(cfg.rams_github_egress_caller_token, "GET", f"/repos/{repository}/commits/main",
-                           timeout=cfg.rms_github_api_timeout_seconds)
+def _read_json(cfg: Settings, path: str) -> Any:
+    """Read a GitHub JSON payload with bounded retries for transient failures.
+
+    An authoritative 404 is returned immediately. Transport errors, 429 and
+    5xx responses are retried within the configured bound. A persisted failure
+    is also None, but callers treat it as unverified and never as evidence to
+    replay an already claimed publication.
+    """
+    attempts = max(1, int(cfg.rms_github_api_max_retries)) + 1
+    for attempt in range(attempts):
+        try:
+            response = request(cfg.rams_github_egress_caller_token, "GET", path,
+                               timeout=cfg.rms_github_api_timeout_seconds)
+        except httpx.HTTPError:
+            if attempt == attempts - 1:
+                return None
+            time.sleep(min(0.05 * (2 ** attempt), 1.0))
+            continue
+        except Exception:
+            return None
         if response.status_code == 404:
             return None
-        data = response.json() if response.status_code == 200 else None
-        if not isinstance(data, dict):
-            raise ValueError("invalid main response")
-        sha = data.get("sha")
-        return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
-    except Exception:
+        if response.status_code == 200:
+            try:
+                return response.json()
+            except ValueError:
+                if attempt == attempts - 1:
+                    return None
+                time.sleep(min(0.05 * (2 ** attempt), 1.0))
+                continue
+        if response.status_code < 500 and response.status_code != 429:
+            return None
+        if attempt == attempts - 1:
+            return None
+        time.sleep(min(0.05 * (2 ** attempt), 1.0))
+    return None
+
+
+def _read_main(cfg: Settings, repository: str) -> str | None:
+    data = _read_json(cfg, f"/repos/{repository}/commits/main")
+    if not isinstance(data, dict):
         return None
+    sha = data.get("sha")
+    return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
 
 
 def _read_ref(cfg: Settings, repository: str, branch: str) -> str | None:
-    try:
-        response = request(cfg.rams_github_egress_caller_token, "GET",
-                           f"/repos/{repository}/git/ref/heads/{branch}", timeout=cfg.rms_github_api_timeout_seconds)
-        if response.status_code == 404:
-            return None
-        data = response.json() if response.status_code == 200 else None
-        if not isinstance(data, dict):
-            raise ValueError("invalid ref response")
-        if data.get("ref") != "refs/heads/" + branch:
-            return None
-        obj = data.get("object")
-        if not isinstance(obj, dict) or obj.get("type") != "commit":
-            return None
-        sha = obj.get("sha")
-        return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
-    except Exception:
+    data = _read_json(cfg, f"/repos/{repository}/git/ref/heads/{branch}")
+    if not isinstance(data, dict):
         return None
+    if data.get("ref") != "refs/heads/" + branch:
+        return None
+    obj = data.get("object")
+    if not isinstance(obj, dict) or obj.get("type") != "commit":
+        return None
+    sha = obj.get("sha")
+    return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
 
 
 def _keys(cfg: Settings, repository: str, branch: str) -> tuple[str, str, str]:

@@ -12,6 +12,7 @@ from repo_mgmt.github_pr import (
     create_or_get_pull_request,
     parse_github_repo,
 )
+import repo_mgmt.github_pr as github_pr_module
 
 
 def _pr_payload(*, number: int = 12, head: str = "rms-qa/website/run-1") -> dict:
@@ -107,3 +108,51 @@ def test_pr_creation_requires_token() -> None:
             title="x",
             body="y",
         )
+
+
+def test_sage_mode_does_not_forward_client_authorization_header(monkeypatch) -> None:
+    legacy_token = "legacy-token"
+    sage_token = "s" * 43
+    seen: list[str] = []
+    real_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("authorization", ""))
+        assert request.headers["authorization"] == f"Bearer {sage_token}"
+        assert legacy_token not in str(request.headers)
+        envelope = json.loads(request.content)
+        if envelope["operation"] == "pull_list":
+            return httpx.Response(200, json=[], headers={"x-sage-github-result": "ok"})
+        return httpx.Response(201, json={
+            "number": 27,
+            "html_url": "https://github.com/Jonathan-Harris1975/AIMS/pull/27",
+            "title": "t",
+            "base": {"ref": "main"},
+            "head": {"ref": "rms-qa/content/2027-01-01T00-00-00Z"},
+        }, headers={"x-sage-github-result": "ok"})
+
+    def fake_client(*args, **kwargs):
+        assert "authorization" not in {key.lower() for key in kwargs.get("headers", {})}
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    legacy_client = httpx.Client(
+        transport=httpx.MockTransport(lambda request: pytest.fail("legacy client used")),
+        headers={"Authorization": f"Bearer {legacy_token}"},
+    )
+    monkeypatch.setattr(github_pr_module.httpx, "Client", fake_client)
+    try:
+        result = create_or_get_pull_request(
+            token="legacy-token",
+            sage_token=sage_token,
+            repo_url="https://github.com/Jonathan-Harris1975/AIMS",
+            base_branch="main",
+            head_branch="rms-qa/content/2027-01-01T00-00-00Z",
+            title="t",
+            body="b",
+            max_retries=0,
+            client=legacy_client,
+        )
+    finally:
+        legacy_client.close()
+    assert result.created is True
+    assert seen == [f"Bearer {sage_token}", f"Bearer {sage_token}"]
