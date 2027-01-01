@@ -140,6 +140,13 @@ def private_api_evidence_from_runs(target_sha, slug, branch, runs, jobs_for_run)
     return latest_observation or empty_private_api_security()
 
 
+def lifecycle_complete(record):
+    return all(record.get(field) == "pass" for field in (
+        "ci_gate", "socket_status", "codeql_status", "gitleaks_status",
+        "trivy_status", "codecov_status", "security_coverage_status", "deployment_status",
+    ))
+
+
 def lifecycle_final_state(record, fields, security_status="unknown"):
     """Keep lifecycle GREEN fail-closed across public or private security coverage."""
     coverage = record.get("security_coverage_status", "unknown")
@@ -415,10 +422,7 @@ def main() -> None:
     args.output.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps({"record": "written", "repository": args.repository,
                       "final_state": record["final_state"],
-                      "complete": all(record[field] == "pass" for field in (
-                          "ci_gate", "socket_status", "codeql_status", "gitleaks_status",
-                          "trivy_status", "codecov_status", "security_coverage_status", "deployment_status",
-                      ))}))
+                      "complete": lifecycle_complete(record)}))
 
 
 if __name__ == "__main__":
